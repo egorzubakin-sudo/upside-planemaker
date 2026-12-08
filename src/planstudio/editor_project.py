@@ -16,8 +16,14 @@ STYLE_KEYS = {"stroke", "fill", "opacity", "width", "visible", "order"}
 
 
 def default_design():
-    return {"format": DESIGN, "version": 1, "categories": {
-        "Стены": {}, "Мебель": {}, "Подписи": {}, "Технические": {"visible": False},
+    return {"format": DESIGN, "version": 1, "label": "DEMO • маркетинг", "categories": {
+        "Стены": {"fill": "#405160"}, "Колонны": {"fill": "#526779"},
+        "Перегородки": {"stroke": "#8292a2"}, "Окна": {"stroke": "#7299c0"},
+        "Двери": {"stroke": "#55728e"}, "Офисы": {"fill": "#dfeaf5"},
+        "Ритейл": {"fill": "#e7e5f1"}, "МОП": {"fill": "#e6e9ed"},
+        "Технические помещения": {}, "Мебель": {"stroke": "#607e96"},
+        "Инженерные обозначения": {}, "Технические": {"visible": False},
+        "Подписи": {}, "Неизвестные": {},
     }}
 
 
@@ -75,9 +81,9 @@ def floor(project, page):
         "exports": []})
 
 
-def make_lot(id, name, vertices):
+def make_lot(id, name, vertices, *, wall="axis", area_pt2=None):
     return {"id": id, "name": name, "vertices": vertices, "confirmed": True,
-            "crm": None, "variants": [], "exports": []}
+            "wall": wall, "area_pt2": area_pt2, "crm": None, "variants": [], "exports": []}
 
 
 def write_project(path, model, source, geometry):

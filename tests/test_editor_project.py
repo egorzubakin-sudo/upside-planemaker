@@ -49,6 +49,15 @@ class EditorProjectTests(unittest.TestCase):
             self.assertEqual(lot["id"], "lot-1")
             self.assertIsNone(lot["crm"])
 
+    def test_adjacent_hidden_paths_are_all_removed(self):
+        svg = ET.fromstring('<svg xmlns="http://www.w3.org/2000/svg"><g>'
+                            '<path d="M0 0 L6 6"/><path d="M1 1 L7 7"/>'
+                            '<path d="M9 9 L10 10"/></g></svg>')
+        first, second, third = assign_ids(svg)
+        hidden = {key: {"visible": False} for key in (first, second)}
+        result = style_svg(ET.tostring(svg), default_design(), {}, hidden, {})
+        self.assertEqual(list(geometry_signature(result)), [third])
+
     def test_style_keeps_geometry_and_moves_object_between_clipped_groups(self):
         base = ET.fromstring('''<svg xmlns="http://www.w3.org/2000/svg"><defs/>
             <g transform="translate(2)" clip-path="url(#clip)">

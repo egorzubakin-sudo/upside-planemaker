@@ -11,7 +11,7 @@ from .performance import measure, record
 with measure("ui.import.qt"):
     from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
-from .editor_project import check_style, design_code, floor, make_lot, new_project
+from .editor_project import check_style, default_design, design_code, floor, make_lot, new_project
 from .editor_theme import STYLE
 from .performance import cache_dir
 from uuid import uuid4
@@ -143,6 +143,8 @@ class Worker(C.QObject):
 class Canvas(W.QGraphicsView):
     select_at = C.Signal(C.QPointF)
     polygon_done = C.Signal(list)
+    measured = C.Signal(list)
+    area_selected = C.Signal(list)
     view_changed = C.Signal()
 
     def __init__(self):
@@ -153,7 +155,11 @@ class Canvas(W.QGraphicsView):
         self.setRenderHint(G.QPainter.RenderHint.Antialiasing)
         self.vertices = None
         self.mark = None
-        self.lot_marks = []
+        self.measure_points = None
+        self.moving_vertex = None
+        self.editing_outline = False
+        self.area_start = None
+        self.area_mode = False
 
     def wheelEvent(self, event):
         self.setTransformationAnchor(W.QGraphicsView.ViewportAnchor.AnchorUnderMouse)
@@ -170,8 +176,13 @@ class Canvas(W.QGraphicsView):
         super().resizeEvent(event)
         self.view_changed.emit()
 
-    def begin_polygon(self):
-        self.vertices = []
+    def begin_polygon(self, vertices=None):
+        self.measure_points = None
+        self.vertices = [list(p) for p in vertices] if vertices else []
+        self.editing_outline = bool(vertices)
+        self.moving_vertex = None
+        if vertices:
+            self.mark_polygon(self.vertices)
         self.setDragMode(W.QGraphicsView.DragMode.NoDrag)
         self.setCursor(C.Qt.CursorShape.CrossCursor)
 
@@ -181,10 +192,37 @@ class Canvas(W.QGraphicsView):
         vertices, self.vertices = self.vertices, None
         self.setDragMode(W.QGraphicsView.DragMode.ScrollHandDrag)
         self.unsetCursor()
+        self.moving_vertex = None
         self.polygon_done.emit(vertices)
+
+    def start_measurement(self):
+        self.vertices = None
+        self.measure_points = []
+        self.setDragMode(W.QGraphicsView.DragMode.NoDrag)
+        self.setCursor(C.Qt.CursorShape.CrossCursor)
+
+    def start_area(self):
+        self.vertices = self.measure_points = None
+        self.area_mode = True
+        self.area_start = None
+        self.setDragMode(W.QGraphicsView.DragMode.NoDrag)
+        self.setCursor(C.Qt.CursorShape.CrossCursor)
 
     def mousePressEvent(self, event):
         self.clicked = event.position().toPoint()
+        if self.area_mode and event.button() == C.Qt.MouseButton.LeftButton:
+            self.area_start = self.mapToScene(self.clicked)
+            return
+        if self.measure_points is not None and event.button() == C.Qt.MouseButton.LeftButton:
+            spot = self.mapToScene(self.clicked)
+            if self.sceneRect().contains(spot):
+                self.measure_points.append([spot.x(), spot.y()])
+                if len(self.measure_points) == 2:
+                    positions, self.measure_points = self.measure_points, None
+                    self.setDragMode(W.QGraphicsView.DragMode.ScrollHandDrag)
+                    self.unsetCursor()
+                    self.measured.emit(positions)
+            return
         if self.vertices is not None:
             if event.button() == C.Qt.MouseButton.RightButton:
                 self.finish_polygon()
@@ -192,12 +230,39 @@ class Canvas(W.QGraphicsView):
             if event.button() == C.Qt.MouseButton.LeftButton:
                 spot = self.mapToScene(self.clicked)
                 if self.sceneRect().contains(spot):
-                    self.vertices.append([spot.x(), spot.y()])
+                    if self.editing_outline and self.moving_vertex is None:
+                        vertex = min(range(len(self.vertices)), key=lambda i: math.dist(
+                            self.vertices[i], (spot.x(), spot.y())))
+                        if math.dist(self.vertices[vertex], (spot.x(), spot.y())) * self.transform().m11() <= 14:
+                            self.moving_vertex = vertex
+                            return
+                    if self.moving_vertex is not None:
+                        self.vertices[self.moving_vertex] = [spot.x(), spot.y()]
+                        self.moving_vertex = None
+                    else:
+                        self.vertices.append([spot.x(), spot.y()])
                     self.mark_polygon(self.vertices)
                 return
         super().mousePressEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if self.area_mode and self.area_start is not None:
+            current = self.mapToScene(event.position().toPoint())
+            self.mark_polygon([[self.area_start.x(), self.area_start.y()],
+                [current.x(), self.area_start.y()], [current.x(), current.y()], [self.area_start.x(), current.y()]])
+            return
+        super().mouseMoveEvent(event)
+
     def mouseReleaseEvent(self, event):
+        if self.area_mode and self.area_start is not None and event.button() == C.Qt.MouseButton.LeftButton:
+            rect = C.QRectF(self.area_start, self.mapToScene(event.position().toPoint())).normalized()
+            self.area_start = None
+            self.area_mode = False
+            self.unsetCursor()
+            self.setDragMode(W.QGraphicsView.DragMode.ScrollHandDrag)
+            if rect.width() > 0 and rect.height() > 0:
+                self.area_selected.emit([rect.left(), rect.top(), rect.right(), rect.bottom()])
+            return
         super().mouseReleaseEvent(event)
         if (self.vertices is None and event.button() == C.Qt.MouseButton.LeftButton
                 and (event.position().toPoint() - self.clicked).manhattanLength() < 4):
@@ -229,7 +294,10 @@ class ExportDialog(W.QDialog):
                 title = (lot["name"] if lot else "Этаж целиком") + " · " + variant["name"]
                 item = W.QListWidgetItem(title, self.targets)
                 item.setData(C.Qt.ItemDataRole.UserRole, {"lot": lot, "variant": variant["overrides"], "name": title})
-                item.setCheckState(C.Qt.CheckState.Checked if self.targets.count() == 1 else C.Qt.CheckState.Unchecked)
+                first_variant = variant is active["variants"][0]
+                default = (lot is None and studio.current_lot is None) or (
+                    lot is not None and lot["id"] == studio.current_lot)
+                item.setCheckState(C.Qt.CheckState.Checked if default and first_variant else C.Qt.CheckState.Unchecked)
         fields.addWidget(self.targets)
         form = W.QFormLayout()
         formats = W.QHBoxLayout()
@@ -269,7 +337,11 @@ class ExportDialog(W.QDialog):
         self.preview.setMinimumWidth(284)
         layout.addWidget(self.preview, 2)
         self.targets.currentItemChanged.connect(self.refresh_preview)
-        self.targets.setCurrentRow(0)
+        self.targets.itemChanged.connect(lambda item: self.targets.setCurrentItem(item)
+                                         if item.checkState() == C.Qt.CheckState.Checked else None)
+        chosen = next((i for i in range(self.targets.count())
+                       if self.targets.item(i).checkState() == C.Qt.CheckState.Checked), 0)
+        self.targets.setCurrentRow(chosen)
         studio.worker.progress.connect(self.progress)
 
     def choose_directory(self):
@@ -314,6 +386,10 @@ class ExportDialog(W.QDialog):
 
     def finished(self, report):
         self.export_report = report
+        if report["status"] in {"complete", "partial"}:
+            self.studio.active().setdefault("exports", []).append({
+                "directory": report["directory"], "status": report["status"], "items": report["items"]})
+            self.studio.mark_dirty()
         title = {"complete": "Готово", "partial": "Экспорт выполнен не полностью",
                  "failed": "Экспорт не выполнен"}[report["status"]]
         self.report.setPlainText(title + "\n" + report["directory"] + "\n" + "\n".join(
@@ -342,6 +418,10 @@ class Studio(W.QMainWindow):
         self.dirty = False
         self.edit_revision = 0
         self.recovery_id = uuid4().hex[:12]
+        self.current_lot = None
+        self.edit_lot = None
+        self.candidates = []
+        self.candidate_marks = None
         self.undo = G.QUndoStack(self)
         self.undo.setUndoLimit(80)
         self.autosave_timer = C.QTimer(self, interval=2200, singleShot=True)
@@ -372,17 +452,18 @@ class Studio(W.QMainWindow):
     def toolbar(self):
         bar = self.addToolBar("Инструменты")
         bar.setMovable(False)
-        brand = W.QLabel("UPSIDE  /  Plan Studio")
+        brand = W.QLabel("Plan Studio")
         brand.setObjectName("brand")
         bar.addWidget(brand)
         entries = (
-            ("Открыть PDF", self.ask_pdf, "Ctrl+O"),
-            ("Открыть проект", self.ask_project, "Ctrl+Shift+O"),
-            ("Сохранить проект", self.ask_save, "Ctrl+S"),
+            ("PDF", self.ask_pdf, "Ctrl+O"),
+            ("Проект", self.ask_project, "Ctrl+Shift+O"),
+            ("Сохранить", self.ask_save, "Ctrl+S"),
             ("Восстановить", self.ask_recovery, ""),
             ("Вписать", self.fit, "0"),
-            ("Контур лота", self.begin_lot, "L"),
-            ("Завершить контур", self.finish_lot, "Return"),
+            ("Очистка", self.clean_dialog, ""),
+            ("Контуры", self.lot_menu, "L"),
+            ("Готов контур", self.finish_lot, "Return"),
             ("Дизайн-код", self.design_menu, ""),
             ("Экспорт", self.export_dialog, "Ctrl+E"),
         )
@@ -393,11 +474,16 @@ class Studio(W.QMainWindow):
         bar.addSeparator()
         undo = self.undo.createUndoAction(self, "Отмена")
         undo.triggered.connect(self.properties)
+        undo.setIcon(self.style().standardIcon(W.QStyle.StandardPixmap.SP_ArrowBack))
         undo.setShortcut(G.QKeySequence.StandardKey.Undo)
         redo = self.undo.createRedoAction(self, "Повтор")
         redo.triggered.connect(self.properties)
+        redo.setIcon(self.style().standardIcon(W.QStyle.StandardPixmap.SP_ArrowForward))
         redo.setShortcut(G.QKeySequence.StandardKey.Redo)
         bar.addActions([undo, redo])
+        for action in (undo, redo):
+            button = bar.widgetForAction(action)
+            button.setToolButtonStyle(C.Qt.ToolButtonStyle.ToolButtonIconOnly)
 
     def panel(self, name, title):
         frame = W.QFrame()
@@ -429,6 +515,20 @@ class Studio(W.QMainWindow):
         self.scale.editingFinished.connect(self.save_scale)
         projects.addWidget(W.QLabel("Подтверждённый масштаб"))
         projects.addWidget(self.scale)
+        calibrate = W.QPushButton("Калибровать по двум точкам")
+        calibrate.clicked.connect(self.start_calibration)
+        projects.addWidget(calibrate)
+        self.wall_rule = W.QComboBox()
+        for title, rule in (("По внутренней грани", "inner"), ("По оси стены", "axis"), ("По внешней грани", "outer")):
+            self.wall_rule.addItem(title, rule)
+        self.wall_rule.setCurrentIndex(1)
+        projects.addWidget(W.QLabel("Правило границы лота"))
+        projects.addWidget(self.wall_rule)
+        self.snap_lot = W.QCheckBox("Привязывать вершины к чертежу")
+        projects.addWidget(self.snap_lot)
+        self.lot_area = W.QLabel("")
+        self.lot_area.setWordWrap(True)
+        projects.addWidget(self.lot_area)
         self.variants = W.QComboBox()
         self.variants.currentIndexChanged.connect(self.change_variant)
         self.add_panel("Проект", left, C.Qt.DockWidgetArea.LeftDockWidgetArea, 235)
@@ -436,6 +536,10 @@ class Studio(W.QMainWindow):
         self.canvas.select_at.connect(self.pick)
         self.canvas.view_changed.connect(self.schedule_detail)
         self.canvas.polygon_done.connect(self.add_lot)
+        self.canvas.measured.connect(self.calibrated)
+        self.canvas.area_selected.connect(self.hide_area)
+        self.workflow = W.QLabel("Откройте чертёж")
+        central_layout.addWidget(self.workflow)
         central_layout.addWidget(self.canvas, 1)
         bottom = W.QHBoxLayout()
         bottom.setContentsMargins(10, 4, 10, 4)
@@ -490,6 +594,12 @@ class Studio(W.QMainWindow):
         reset = W.QPushButton("Сбросить параметры")
         reset.clicked.connect(self.reset_style)
         properties.addWidget(reset)
+        similar = W.QPushButton("Назначить категорию похожим")
+        similar.clicked.connect(self.assign_similar)
+        properties.addWidget(similar)
+        area = W.QPushButton("Скрыть объекты в рамке")
+        area.clicked.connect(self.begin_hide_area)
+        properties.addWidget(area)
         properties.addStretch(1)
         self.add_panel("Свойства", right, C.Qt.DockWidgetArea.RightDockWidgetArea, 290)
 
@@ -521,6 +631,7 @@ class Studio(W.QMainWindow):
         self.recovery_id = uuid4().hex[:12]
         self.source, self.project, self.project_path = path, None, None
         self.doc, self.geometry, self.dirty = None, {}, False
+        self.clear_candidates()
         self.canvas.scene_ref.clear()
         self.canvas.mark = self.base_item = self.detail_item = None
         self.open_page(1)
@@ -534,6 +645,7 @@ class Studio(W.QMainWindow):
         for lane in ("preview", "detail", "index", "pick"):
             self.worker.cancel(lane)
         self.pending_visibility = visibility
+        self.clear_candidates()
         hidden = visibility if visibility is not None else floor(self.project, number)["hidden"] if self.project else []
         self.statusBar().showMessage(f"Чтение листа {number}…")
         self.worker.submit("open", {"path": self.source, "page": number, "hidden": hidden},
@@ -548,6 +660,8 @@ class Studio(W.QMainWindow):
 
     def document_ready(self, result, visibility=None):
         self.doc = result
+        self.current_lot = self.edit_lot = None
+        self.lot_area.clear()
         self.pending_visibility = None
         self.selected, self.variant = None, 0
         self.hit_stack, self.hit_cursor = [], -1
@@ -562,6 +676,7 @@ class Studio(W.QMainWindow):
         self.geometry[result["key"]] = result["base"]
         self.refresh_tree()
         self.properties()
+        self.update_workflow()
         self.request_preview(fit=True)
 
     def active(self):
@@ -581,14 +696,21 @@ class Studio(W.QMainWindow):
             item.setData(0, C.Qt.ItemDataRole.UserRole, ("page", number))
             if number == self.doc["page"]:
                 layers = W.QTreeWidgetItem(item, ["Слои"])
+                groups = {}
                 for layer in self.doc["layers"]:
-                    node = W.QTreeWidgetItem(layers, [layer["name"]])
-                    node.setData(0, C.Qt.ItemDataRole.UserRole, ("layer", layer["xref"]))
-                    node.setCheckState(0, C.Qt.CheckState.Checked if layer["default_on"] else C.Qt.CheckState.Unchecked)
+                    groups.setdefault(layer["name"], []).append(layer)
+                for name, entries in groups.items():
+                    parent = layers
+                    if len(entries) > 1:
+                        parent = W.QTreeWidgetItem(layers, [f"{name} · {len(entries)}"])
+                    for i, layer in enumerate(entries, 1):
+                        node = W.QTreeWidgetItem(parent, [name if len(entries) == 1 else f"Экземпляр {i}"])
+                        node.setData(0, C.Qt.ItemDataRole.UserRole, ("layer", layer["xref"]))
+                        node.setCheckState(0, C.Qt.CheckState.Checked if layer["default_on"] else C.Qt.CheckState.Unchecked)
                 lots = W.QTreeWidgetItem(item, ["Лоты"])
                 for lot in self.active()["lots"]:
                     node = W.QTreeWidgetItem(lots, [lot["name"]])
-                    node.setData(0, C.Qt.ItemDataRole.UserRole, ("lot", lot["vertices"]))
+                    node.setData(0, C.Qt.ItemDataRole.UserRole, ("lot", lot["id"]))
                 item.setExpanded(True)
                 layers.setExpanded(True)
                 lots.setExpanded(True)
@@ -606,7 +728,12 @@ class Studio(W.QMainWindow):
         if data and data[0] == "page" and data[1] != self.doc["page"]:
             self.open_page(data[1])
         elif data and data[0] == "lot":
-            self.canvas.mark_polygon(data[1])
+            self.current_lot = data[1]
+            lot = self.selected_lot()
+            if lot:
+                self.canvas.mark_polygon(lot["vertices"])
+                self.wall_rule.setCurrentIndex(max(0, self.wall_rule.findData(lot.get("wall", "axis"))))
+                self.update_lot_area()
 
     def layer_changed(self, item, _column):
         data = item.data(0, C.Qt.ItemDataRole.UserRole)
@@ -710,6 +837,13 @@ class Studio(W.QMainWindow):
     def pick(self, at):
         if not self.doc:
             return
+        if self.candidates:
+            hits = [item for item in self.candidates if G.QPolygonF([
+                C.QPointF(*p) for p in item["vertices"]]).containsPoint(at, C.Qt.FillRule.OddEvenFill)]
+            if hits:
+                candidate = min(hits, key=lambda item: item["area_pt2"])
+                self.review_candidate(candidate)
+            return
         current = self.generation
         self.worker.submit("pick", {**self.doc, "at": [at.x(), at.y()]},
             lambda matches: self.show_picks(matches) if current == self.generation else None,
@@ -785,6 +919,29 @@ class Studio(W.QMainWindow):
             self.record_edit(self.active()["assignments"], self.selected, name or MISSING, "Назначить категорию")
         self.properties()
 
+    def assign_similar(self):
+        if not self.selected:
+            return
+        category = self.active()["assignments"].get(self.selected)
+        if not category:
+            self.statusBar().showMessage("Сначала назначьте категорию выбранному объекту.")
+            return
+        generation = self.generation
+
+        def proposed(keys):
+            if generation != self.generation:
+                return
+            question = (f"Назначить «{category}» {len(keys)} объектам с похожим стилем? "
+                        "Проверьте результат на плане. Действие можно отменить.")
+            if W.QMessageBox.question(self, "Классификация", question) != W.QMessageBox.StandardButton.Yes:
+                return
+            assignments = self.active()["assignments"]
+            updated = {**assignments, **{key: category for key in keys}}
+            self.record_edit(self.active(), "assignments", updated, "Назначить категорию похожим")
+            self.properties()
+
+        self.worker.submit("similar", {**self.doc, "object": self.selected}, proposed, lane="similar")
+
     def style_target(self):
         if self.category_scope.isChecked():
             key = self.active()["assignments"].get(self.selected)
@@ -825,6 +982,7 @@ class Studio(W.QMainWindow):
 
     def mark_dirty(self):
         self.dirty = True
+        self.update_workflow()
         self.edit_revision += 1
         self.autosave_timer.start()
 
@@ -835,8 +993,136 @@ class Studio(W.QMainWindow):
         self.clear_detail()
         self.preview_timer.start(100)
 
+    def update_workflow(self):
+        if not self.doc:
+            self.workflow.setText("Откройте чертёж")
+            return
+        data = self.active()
+        stages = (("Импорт", True), ("Очистка", data.get("cleanup_reviewed") or bool(data["hidden"])),
+                  ("Оформление", bool(data["assignments"])), ("Лоты", bool(data["lots"])),
+                  ("Варианты", len(data["variants"]) > 1), ("Экспорт", bool(data.get("exports"))))
+        self.workflow.setText("   →   ".join(f"{title} {'✓' if done else '○'}" for title, done in stages))
+
+    def begin_hide_area(self):
+        if self.doc:
+            self.clear_candidates()
+            self.canvas.start_area()
+            self.statusBar().showMessage("Протяните рамку вокруг деталей, которые нужно скрыть.")
+
+    def hide_area(self, bounds):
+        generation = self.generation
+
+        def found(keys):
+            if generation != self.generation or not keys:
+                return
+            confirm = W.QMessageBox.question(self, "Очистка по рамке",
+                f"Скрыть {len(keys)} объектов целиком внутри рамки? Исходный PDF сохранится.")
+            if confirm != W.QMessageBox.StandardButton.Yes:
+                return
+            data = self.active()
+            overrides = {**data["overrides"], **{key: {**data["overrides"].get(key, {}), "visible": False}
+                                                 for key in keys}}
+            data["cleanup_reviewed"] = True
+            self.record_edit(data, "overrides", overrides, "Очистить выделенную область")
+
+        self.worker.submit("pick_area", {**self.doc, "selection": bounds}, found, lane="pick")
+
+    def clean_dialog(self):
+        if not self.doc:
+            return
+        self.worker.submit("cleanup", self.doc, self.show_cleanup)
+
+    def show_cleanup(self, report):
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle("Очистка листа · DEMO")
+        layout = W.QVBoxLayout(dialog)
+        note = W.QLabel("Проверьте флажки предлагаемых технических слоёв. Неизвестные слои сохранены.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        layers = W.QListWidget()
+        layout.addWidget(layers)
+        selected = set(self.active()["hidden"])
+        for layer in report["layers"]:
+            label = layer["name"].strip() + (" · предложено скрыть" if layer["visibility"] == "hide" else "")
+            item = W.QListWidgetItem(label, layers)
+            item.setData(C.Qt.ItemDataRole.UserRole, layer["xref"])
+            item.setCheckState(C.Qt.CheckState.Checked if layer["visibility"] == "hide" or layer["xref"] in selected
+                               else C.Qt.CheckState.Unchecked)
+            if layer["name"].strip() == "0":
+                item.setFlags(item.flags() & ~C.Qt.ItemFlag.ItemIsEnabled)
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok | W.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == W.QDialog.DialogCode.Accepted:
+            proposed = sorted(layers.item(i).data(C.Qt.ItemDataRole.UserRole) for i in range(layers.count())
+                              if layers.item(i).checkState() == C.Qt.CheckState.Checked)
+            self.active()["cleanup_reviewed"] = True
+            self.mark_dirty()
+            if proposed != self.active()["hidden"]:
+                self.open_page(self.doc["page"], proposed)
+
+    def lot_menu(self):
+        if not self.doc:
+            return
+        menu = W.QMenu(self)
+        menu.addAction("Нарисовать контур", self.begin_lot)
+        menu.addAction("Предложить контуры", self.suggest_lots)
+        edit = menu.addAction("Изменить выбранный контур", self.edit_selected_lot)
+        edit.setEnabled(self.selected_lot() is not None)
+        link = menu.addAction("Связать выбранный лот с CRM", self.link_crm_dialog)
+        link.setEnabled(self.selected_lot() is not None)
+        menu.addAction("Убрать подсказки контуров", self.clear_candidates)
+        menu.exec(G.QCursor.pos())
+
+    def clear_candidates(self):
+        self.candidates = []
+        if self.candidate_marks is not None:
+            self.canvas.scene_ref.removeItem(self.candidate_marks)
+            self.candidate_marks = None
+
+    def suggest_lots(self):
+        if self.doc:
+            self.statusBar().showMessage("Поиск замкнутых контуров…")
+            current = self.generation
+            self.worker.submit("suggest", {**self.doc, "minimum_area": 750},
+                lambda result: self.show_candidates(result) if current == self.generation else None, lane="suggest")
+
+    def show_candidates(self, report):
+        self.clear_candidates()
+        self.candidates = report["candidates"][:40]
+        combined = G.QPainterPath()
+        for item in self.candidates:
+            combined.addPolygon(G.QPolygonF([C.QPointF(*p) for p in item["vertices"]]))
+            combined.closeSubpath()
+        self.candidate_marks = self.canvas.scene_ref.addPath(combined, G.QPen(G.QColor("#378ee0"), 1.4))
+        count = len(self.candidates)
+        self.statusBar().showMessage(f"Показано контуров: {count}. Щёлкните по кандидату для проверки."
+                                     if count else "Подходящих замкнутых контуров не найдено. Нарисуйте контур вручную.")
+
+    def review_candidate(self, candidate):
+        self.clear_candidates()
+        self.edit_lot = None
+        self.canvas.begin_polygon(candidate["vertices"])
+        self.statusBar().showMessage("Проверьте найденную границу. Можно передвинуть вершины и завершить контур.")
+
+    def selected_lot(self):
+        if self.doc:
+            return next((lot for lot in self.active()["lots"] if lot["id"] == self.current_lot), None)
+        return None
+
+    def edit_selected_lot(self):
+        lot = self.selected_lot()
+        if lot:
+            self.clear_candidates()
+            self.edit_lot = lot["id"]
+            self.canvas.begin_polygon(lot["vertices"])
+            self.statusBar().showMessage("Щёлкните по вершине, затем по её новому месту.")
+
     def begin_lot(self):
         if self.doc:
+            self.clear_candidates()
+            self.edit_lot = None
             self.canvas.begin_polygon()
             self.statusBar().showMessage("Поставьте вершины контура. Правая кнопка завершает контур.")
 
@@ -844,17 +1130,130 @@ class Studio(W.QMainWindow):
         self.canvas.finish_polygon()
 
     def add_lot(self, vertices):
-        name, ok = W.QInputDialog.getText(self, "Подтвердить границу лота", "Имя лота")
+        lot = next((item for item in self.active()["lots"] if item["id"] == self.edit_lot), None)
+        name, ok = W.QInputDialog.getText(self, "Подтвердить границу лота", "Имя лота",
+                                         text=lot["name"] if lot else "")
         if ok and name.strip():
             generation = self.generation
+            wall = self.wall_rule.currentData()
 
-            def confirmed(_):
-                if generation == self.generation:
-                    self.active()["lots"].append(make_lot(uuid4().hex[:12], name.strip(), vertices))
-                    self.mark_dirty()
-                    self.refresh_tree()
+            def confirmed(result):
+                if generation != self.generation:
+                    return
+                if lot:
+                    lot.update(name=name.strip(), wall=wall, **result)
+                    # A changed boundary requires fresh review of its CRM binding.
+                    lot["crm"] = None
+                else:
+                    created = make_lot(uuid4().hex[:12], name.strip(), result["vertices"],
+                                       wall=wall, area_pt2=result["area_pt2"])
+                    self.active()["lots"].append(created)
+                    self.current_lot = created["id"]
+                self.edit_lot = None
+                self.canvas.mark_polygon(result["vertices"])
+                self.mark_dirty()
+                self.refresh_tree()
+                self.update_lot_area()
 
-            self.worker.submit("validate_lot", {"vertices": vertices, "rect": self.doc["rect"]}, confirmed)
+            self.worker.submit("validate_lot", {**self.doc, "vertices": vertices, "wall": wall,
+                                               "snap": self.snap_lot.isChecked()}, confirmed)
+
+    def link_crm_dialog(self):
+        lot = self.selected_lot()
+        if not lot:
+            return
+        path, _ = W.QFileDialog.getOpenFileName(self, "Выберите CRM", filter="Excel (*.xlsx)")
+        if not path:
+            return
+        header, accepted = W.QInputDialog.getInt(self, "Строка заголовков", "Строка заголовков Excel", 1, 1)
+        if accepted:
+            self.worker.submit("crm_inspect", {"path": path, "header_row": header},
+                               lambda report: self.crm_values(path, header, report, lot))
+
+    def crm_values(self, path, header, report, lot):
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle("Подтвердить сопоставление CRM")
+        form = W.QFormLayout(dialog)
+        sheet = W.QComboBox()
+        sheet.addItems([value["name"] for value in report["sheets"]])
+        form.addRow("Лист Excel", sheet)
+        key = W.QComboBox()
+        second = W.QComboBox()
+        value, second_value = W.QLineEdit(), W.QLineEdit()
+        value.setText(lot["name"])
+        fields = W.QListWidget()
+
+        def fill_columns(index):
+            key.clear()
+            second.clear()
+            fields.clear()
+            columns = list(dict.fromkeys(report["sheets"][index]["headers"]))
+            key.addItems(columns)
+            second.addItems(["", *columns])
+            for name in columns:
+                item = W.QListWidgetItem(name, fields)
+                item.setCheckState(C.Qt.CheckState.Unchecked)
+
+        sheet.currentIndexChanged.connect(fill_columns)
+        fill_columns(0)
+        form.addRow("Ключ CRM", key)
+        form.addRow("Значение", value)
+        form.addRow("Второй ключ (если нужен)", second)
+        form.addRow("Второе значение", second_value)
+        form.addRow("Поля для проекта", fields)
+        buttons = W.QDialogButtonBox(W.QDialogButtonBox.StandardButton.Ok | W.QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != W.QDialog.DialogCode.Accepted:
+            return
+        columns, values = [key.currentText()], [value.text()]
+        if second.currentText():
+            columns.append(second.currentText())
+            values.append(second_value.text())
+        requested = [fields.item(i).text() for i in range(fields.count())
+                     if fields.item(i).checkState() == C.Qt.CheckState.Checked]
+        generation = self.generation
+
+        def saved(link):
+            if generation == self.generation:
+                self.record_edit(lot, "crm", link, "Подтвердить связь с CRM")
+                self.update_lot_area()
+
+        self.worker.submit("crm_link", {**self.doc, "path": path, "sheet": sheet.currentText(),
+                                       "header_row": header, "lot": lot, "key_columns": columns,
+                                       "key_values": values, "fields": requested}, saved)
+
+    def start_calibration(self):
+        if self.doc:
+            self.clear_candidates()
+            self.canvas.start_measurement()
+            self.statusBar().showMessage("Укажите две точки с известным расстоянием.")
+
+    def calibrated(self, positions):
+        length = math.dist(*positions)
+        if length <= 0.0001:
+            self.problem("Выберите две разные точки.")
+            return
+        mm, ok = W.QInputDialog.getDouble(self, "Калибровка", "Расстояние между точками, мм",
+                                         1000, 0.01, 10000000, 2)
+        if ok:
+            self.scale.setValue(mm / length)
+            self.save_scale()
+
+    def update_lot_area(self):
+        lot = self.selected_lot()
+        if lot is None:
+            self.lot_area.clear()
+            return
+        scale, area = self.active()["scale_mm_per_pt"], lot.get("area_pt2")
+        if scale and area is not None:
+            message = f"Геометрическая площадь: {area * scale**2 / 1e6:.2f} м²"
+        else:
+            message = "Геометрическая площадь ожидает подтверждённого масштаба."
+        if lot.get("crm"):
+            message += "\nCRM: строка " + str(lot["crm"]["crm"]["row"])
+        self.lot_area.setText(message)
 
     def save_scale(self):
         if self.doc:
@@ -862,6 +1261,7 @@ class Studio(W.QMainWindow):
             if scale != self.active()["scale_mm_per_pt"]:
                 self.active()["scale_mm_per_pt"] = scale
                 self.mark_dirty()
+            self.update_lot_area()
 
     def change_variant(self, index):
         if self.doc and index >= 0:
@@ -955,6 +1355,7 @@ class Studio(W.QMainWindow):
             self.source, self.project = data["source"], data["model"]
             self.project_path = None if recovery else path
             self.geometry, self.dirty = data["geometry"], recovery
+            self.clear_candidates()
             self.canvas.scene_ref.clear()
             self.canvas.mark = self.base_item = self.detail_item = None
             self.open_page(self.project["active_page"])
@@ -964,9 +1365,17 @@ class Studio(W.QMainWindow):
         if not self.project:
             return
         menu = W.QMenu(self)
+        menu.addAction("Применить DEMO дизайн-код", self.apply_demo)
         menu.addAction("Загрузить дизайн-код JSON", self.read_design)
         menu.addAction("Сохранить дизайн-код JSON", self.write_design)
         menu.exec(G.QCursor.pos())
+
+    def apply_demo(self):
+        current = self.project["design_code"]
+        demo = default_design()
+        demo["categories"] = {**current["categories"], **demo["categories"]}
+        self.record_edit(self.project, "design_code", demo, "Применить DEMO дизайн-код")
+        self.properties()
 
     def read_design(self):
         path, _ = W.QFileDialog.getOpenFileName(self, "Дизайн-код", filter="JSON (*.json)")

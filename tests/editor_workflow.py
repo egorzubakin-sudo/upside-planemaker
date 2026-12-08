@@ -123,6 +123,9 @@ svg = Path(dialog.export_report["directory"], "lot-01.svg").read_text(encoding="
 assert "#29acaa" in svg and "#236576" in svg
 assert f'id="{hidden_object}"' not in svg
 dialog.close()
+if studio.dirty:
+    studio.save_project(path)
+    wait(lambda: not studio.dirty)
 studio.grab().save(str(output / "workspace.png"))
 studio.close()
 
@@ -145,6 +148,7 @@ assert {row["format"]: row["status"] for row in partial.export_report["items"]} 
     "svg": "ok", "pdf": "ok", "png": "error",
 }
 partial.close()
+studio.dirty = False
 studio.close()
 print(json.dumps({"workflow": "passed", "test_document": source.name,
                   "vector_objects": len(studio.doc["objects"]), "partial_export": "passed"},

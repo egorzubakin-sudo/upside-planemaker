@@ -3,6 +3,7 @@ import hashlib
 from io import BytesIO
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -164,7 +165,7 @@ def style_svg(base, design, assignments, overrides, variant, *, verify=True):
     for parent in root.iter():
         if parent.tag not in {TAG + "svg", TAG + "g"}:
             continue
-        for node in parent:
+        for node in list(parent):
             key = node.get("id", "")
             if node.tag not in PAINT or not key.startswith("psobj-"):
                 continue
@@ -328,6 +329,17 @@ def pick_at(request):
 
 
 
+def pick_area(request):
+    from shapely import box
+
+    index, entries = picking_index(request)
+    left, top, right, bottom = request["selection"]
+    return [key for i in index.query(box(left, top, right, bottom))
+            for key, x0, y0, x1, y1 in [entries[i]]
+            if left <= x0 <= x1 <= right and top <= y0 <= y1 <= bottom]
+
+
+
 def export_selection(request):
     options = request["options"]
     folder = Path(options["directory"])
@@ -402,6 +414,70 @@ def export_selection(request):
     return report
 
 
+def outline_source(args):
+    from .contours import ContourGeometry
+
+    source = read_source(args["source_copy"])
+    page = page_at(native_document(source, args["hidden"]), args["page"])
+    geometry = CONTOURS.get(args["key"], lambda: ContourGeometry(page, indexed=True))
+    return source, page, geometry
+
+
+def cleanup_choices(args):
+    from .layers import apply_profile
+
+    roots = [Path(__file__).resolve().parents[2]]
+    bootstrap = os.environ.get("PLANSTUDIO_BOOTSTRAP")
+    if bootstrap:
+        roots.insert(0, Path(bootstrap).parent)
+    profile = next((p for root in roots for p in (root / "configs/layer_profiles/demo_pdf.json",)
+                    if p.is_file()), None)
+    demo = json.loads(profile.read_bytes()) if profile else {"version": 1, "rules": []}
+    normalized = {rule["name"].strip(): rule["category"] for rule in demo["rules"]}
+    rules = [{**layer, "category": normalized[layer["name"].strip()],
+              "visibility": "hide" if normalized[layer["name"].strip()] == "hide_candidate" else "keep"}
+             for layer in args["layers"] if layer["name"].strip() in normalized]
+    profile_rules = [{"xref": row["xref"], "category": row["category"], "visibility": row["visibility"]}
+                     for row in rules]
+    return apply_profile(args["layers"], {"version": 1, "source_sha256": args["sha256"],
+                                          "label": "DEMO", "rules": profile_rules}, args["sha256"], cad=False)
+
+
+
+def similar_objects(args):
+    root = ET.fromstring(base_model(args))
+    entries = {}
+    fields = ("fill", "stroke", "stroke-width", "fill-rule", "opacity", "stroke-dasharray")
+
+    def visit(parent, context=()):
+        for node in parent:
+            if node.tag in PAINT and node.get("id", "").startswith("psobj-"):
+                shape = (node.get("d", "").rstrip().upper().endswith("Z") if node.tag == TAG + "path" else True)
+                entries[node.get("id")] = (context, node.tag, shape, tuple(node.get(k) for k in fields))
+            elif node.tag == TAG + "g":
+                label = tuple(value for key, value in node.attrib.items() if key.endswith("}label"))
+                visit(node, (*context, *label))
+
+    visit(root)
+    target = entries[args["object"]]
+    return [key for key, signature in entries.items() if signature == target]
+
+
+def attach_crm(args):
+    from .crm import link_crm
+
+    lot = args["lot"]
+    if lot.get("confirmed") is not True:
+        raise ValueError("Подтвердите границу лота перед сопоставлением.")
+    manifest = json.dumps({"status": "internal_review_only",
+                           "lot": {**lot, "identifier": lot["id"]},
+                           "source_sha256": args["sha256"],
+                           "page_1_based": args["page"]}, ensure_ascii=False).encode()
+    return link_crm(load(args["path"]), manifest, sheet=args["sheet"], header_row=args["header_row"],
+                    key_columns=args["key_columns"], key_values=args["key_values"], fields=args["fields"])
+
+
+
 def dispatch(command, args):
     if command == "open":
         return import_pdf(**args)
@@ -412,21 +488,34 @@ def dispatch(command, args):
         return {}
     if command == "pick":
         return pick_at(args)
+    if command == "pick_area":
+        return pick_area(args)
     if command == "export":
         return export_selection(args)
-    if command == "suggest":
-        from .contours import ContourGeometry, suggest_page
+    if command == "cleanup":
+        return cleanup_choices(args)
+    if command == "similar":
+        return similar_objects(args)
+    if command == "crm_inspect":
+        from .source import inspect
 
-        source = read_source(args["source_copy"])
-        page = page_at(native_document(source, args["hidden"]), args["page"])
-        geometry = CONTOURS.get(args["key"], lambda: ContourGeometry(page, indexed=True))
+        return inspect(load(args["path"]), header_row=args["header_row"])
+    if command == "crm_link":
+        return attach_crm(args)
+    if command == "suggest":
+        from .contours import suggest_page
+
+        source, page, geometry = outline_source(args)
         return suggest_page(source.digest, page, args["hidden"], args.get("box"),
                             args.get("layer_xrefs", []), args.get("minimum_area", 100), geometry=geometry)
     if command == "validate_lot":
-        shape = Polygon(args["vertices"])
-        if not shape.is_valid or shape.area <= 0 or not Polygon(points(pdf.Rect(args["rect"]))).covers(shape):
-            raise ValueError("Контур должен быть простым многоугольником внутри листа.")
-        return {}
+        from .editor_geometry import snap_point, verify_lot
+
+        vertices = args["vertices"]
+        if args.get("snap"):
+            _, page, geometry = outline_source(args)
+            vertices = [snap_point(page, geometry, point, 2) for point in vertices]
+        return verify_lot(vertices, args["rect"], args.get("wall", "axis"))
     if command == "save":
         write_project(args["path"], args["model"], Path(args["source"]).read_bytes(),
                       {key: Path(path).read_bytes() for key, path in args["geometry"].items()})

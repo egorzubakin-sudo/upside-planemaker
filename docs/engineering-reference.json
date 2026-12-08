@@ -70,5 +70,31 @@
     "An already executing native call runs to completion. Only the latest queued interactive request is retained.",
     "Viewport output is cropped; styled Cairo traversal can still visit elements outside the crop.",
     "Vector output remains internal review only. Baseline fidelity is checked at export."
-  ]
+  ],
+  "workflow_pilot": {
+    "source_revision": "2a54aa402ac1b39094f2731d2e4cfcb0a319bf77fa7ec33343254918b6a81315",
+    "manual_gui": "Linux desktop",
+    "verified_manually": [
+      "open",
+      "review_cleanup",
+      "apply_category",
+      "edit_fill",
+      "confirm_lot",
+      "export_svg_pdf_png",
+      "close_application",
+      "restore_project"
+    ],
+    "cleanup_check": {
+      "method": "bounded selection of PDF paths inside the pilot meeting-room",
+      "paths_hidden": 129,
+      "retained_source_geometry": true,
+      "scale_confirmed": false,
+      "notes": "The extracted review sheet retains the printed room name and marks crossing the cleanup rectangle."
+    },
+    "remaining": [
+      "Physical Windows test and multi-floor load benchmark.",
+      "The 5-minute operator target has not been measured in a timed acceptance.",
+      "Commercial CRM and furniture source files are not included with the pilot."
+    ]
+  }
 }
