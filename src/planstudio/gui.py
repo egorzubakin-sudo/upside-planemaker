@@ -11,7 +11,7 @@ from .performance import measure, record
 with measure("ui.import.qt"):
     from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
-from .editor_project import check_style, default_design, design_code, floor, make_lot, new_project
+from .editor_project import check_style, default_design, design_code, floor, make_lot, make_variants, new_project
 from .editor_theme import STYLE
 from .performance import cache_dir
 from uuid import uuid4
@@ -140,11 +140,23 @@ class Worker(C.QObject):
                 self.process.waitForFinished(400)
 
 
+FURNITURE_MIME = "application/x-planstudio-block"
+
+
+class LibraryList(W.QListWidget):
+    def mimeData(self, items):
+        data = C.QMimeData()
+        if items:
+            data.setData(FURNITURE_MIME, items[0].data(C.Qt.ItemDataRole.UserRole).encode())
+        return data
+
+
 class Canvas(W.QGraphicsView):
     select_at = C.Signal(C.QPointF)
     polygon_done = C.Signal(list)
     measured = C.Signal(list)
     area_selected = C.Signal(list)
+    furniture_dropped = C.Signal(str, list)
     view_changed = C.Signal()
 
     def __init__(self):
@@ -152,6 +164,7 @@ class Canvas(W.QGraphicsView):
         self.scene_ref = W.QGraphicsScene(self)
         self.setScene(self.scene_ref)
         self.setDragMode(W.QGraphicsView.DragMode.ScrollHandDrag)
+        self.setAcceptDrops(True)
         self.setRenderHint(G.QPainter.RenderHint.Antialiasing)
         self.vertices = None
         self.mark = None
@@ -160,6 +173,27 @@ class Canvas(W.QGraphicsView):
         self.editing_outline = False
         self.area_start = None
         self.area_mode = False
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(FURNITURE_MIME):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasFormat(FURNITURE_MIME):
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if event.mimeData().hasFormat(FURNITURE_MIME):
+            block = bytes(event.mimeData().data(FURNITURE_MIME)).decode()
+            point = self.mapToScene(event.position().toPoint())
+            self.furniture_dropped.emit(block, [point.x(), point.y()])
+            event.acceptProposedAction()
+        else:
+            super().dropEvent(event)
 
     def wheelEvent(self, event):
         self.setTransformationAnchor(W.QGraphicsView.ViewportAnchor.AnchorUnderMouse)
@@ -290,14 +324,20 @@ class ExportDialog(W.QDialog):
         self.targets = W.QListWidget()
         active = studio.active()
         for lot in [None, *active["lots"]]:
-            for variant in active["variants"]:
+            variants = studio.variants_for(lot)
+            for variant in variants:
                 title = (lot["name"] if lot else "Этаж целиком") + " · " + variant["name"]
                 item = W.QListWidgetItem(title, self.targets)
-                item.setData(C.Qt.ItemDataRole.UserRole, {"lot": lot, "variant": variant["overrides"], "name": title})
-                first_variant = variant is active["variants"][0]
+                item.setData(C.Qt.ItemDataRole.UserRole, {"lot": lot, "variant": variant["overrides"], "name": title,
+                             "layout_variant": variant if lot else None})
+                first_variant = variant is variants[0]
                 default = (lot is None and studio.current_lot is None) or (
                     lot is not None and lot["id"] == studio.current_lot)
                 item.setCheckState(C.Qt.CheckState.Checked if default and first_variant else C.Qt.CheckState.Unchecked)
+                if variant.get("kind") in {"B", "V1", "V2"} and not (
+                        variant.get("annotations") or variant.get("placements")):
+                    item.setFlags(item.flags() & ~C.Qt.ItemFlag.ItemIsEnabled)
+                    item.setToolTip("Сначала настройте этот вариант.")
         fields.addWidget(self.targets)
         form = W.QFormLayout()
         formats = W.QHBoxLayout()
@@ -354,7 +394,8 @@ class ExportDialog(W.QDialog):
             return
         target = current.data(C.Qt.ItemDataRole.UserRole)
         self.studio.worker.submit("preview", {**self.studio.render_args(), "variant": target["variant"],
-                                             "preview_lot": target["lot"]},
+                                             "preview_lot": target["lot"], "layout_lot": target["lot"],
+                                             "layout_variant": target["layout_variant"]},
                                   self.show_preview, self.report.setPlainText, lane="export_preview")
 
     def show_preview(self, result):
@@ -420,10 +461,15 @@ class Studio(W.QMainWindow):
         self.recovery_id = uuid4().hex[:12]
         self.current_lot = None
         self.edit_lot = None
+        self.measure_mode = "scale"
+        self.place_block = None
+        self.furniture_move = None
+        self.mark_symbol = None
         self.candidates = []
         self.candidate_marks = None
         self.undo = G.QUndoStack(self)
         self.undo.setUndoLimit(80)
+        self.undo.indexChanged.connect(lambda _: self.refresh_library() if hasattr(self, "library") else None)
         self.autosave_timer = C.QTimer(self, interval=2200, singleShot=True)
         self.autosave_timer.timeout.connect(self.autosave)
         self.base_item = None
@@ -538,6 +584,7 @@ class Studio(W.QMainWindow):
         self.canvas.polygon_done.connect(self.add_lot)
         self.canvas.measured.connect(self.calibrated)
         self.canvas.area_selected.connect(self.hide_area)
+        self.canvas.furniture_dropped.connect(self.drop_furniture)
         self.workflow = W.QLabel("Откройте чертёж")
         central_layout.addWidget(self.workflow)
         central_layout.addWidget(self.canvas, 1)
@@ -548,6 +595,9 @@ class Studio(W.QMainWindow):
         add = W.QPushButton("Новый вариант")
         add.clicked.connect(self.new_variant)
         bottom.addWidget(add)
+        layout_tools = W.QPushButton("Размеры и мебель")
+        layout_tools.clicked.connect(self.variant_menu)
+        bottom.addWidget(layout_tools)
         central_layout.addLayout(bottom)
         right, properties = self.panel("inspector", "Свойства")
         self.selection = W.QLabel("Выберите графический объект на плане")
@@ -600,6 +650,12 @@ class Studio(W.QMainWindow):
         area = W.QPushButton("Скрыть объекты в рамке")
         area.clicked.connect(self.begin_hide_area)
         properties.addWidget(area)
+        properties.addWidget(W.QLabel("Библиотека мебели"))
+        self.library = LibraryList()
+        self.library.setDragEnabled(True)
+        self.library.setMaximumHeight(110)
+        self.library.itemDoubleClicked.connect(self.choose_furniture)
+        properties.addWidget(self.library)
         properties.addStretch(1)
         self.add_panel("Свойства", right, C.Qt.DockWidgetArea.RightDockWidgetArea, 290)
 
@@ -661,6 +717,7 @@ class Studio(W.QMainWindow):
     def document_ready(self, result, visibility=None):
         self.doc = result
         self.current_lot = self.edit_lot = None
+        self.place_block = self.furniture_move = self.mark_symbol = None
         self.lot_area.clear()
         self.pending_visibility = None
         self.selected, self.variant = None, 0
@@ -676,11 +733,22 @@ class Studio(W.QMainWindow):
         self.geometry[result["key"]] = result["base"]
         self.refresh_tree()
         self.properties()
+        self.refresh_library()
         self.update_workflow()
         self.request_preview(fit=True)
 
     def active(self):
         return floor(self.project, self.doc["page"])
+
+    def variants_for(self, lot):
+        if lot is None:
+            return self.active()["variants"]
+        if not lot.get("variants"):
+            lot["variants"] = make_variants()
+        return lot["variants"]
+
+    def current_variants(self):
+        return self.variants_for(self.selected_lot())
 
     def refresh_tree(self):
         self.tree.blockSignals(True)
@@ -717,7 +785,7 @@ class Studio(W.QMainWindow):
         top.setExpanded(True)
         self.scale.setValue(self.active()["scale_mm_per_pt"] or 0)
         self.variants.clear()
-        self.variants.addItems([value["name"] for value in self.active()["variants"]])
+        self.variants.addItems([value["name"] for value in self.current_variants()])
         self.variants.setCurrentIndex(self.variant)
         self.variants.blockSignals(False)
         self.scale.blockSignals(False)
@@ -727,13 +795,22 @@ class Studio(W.QMainWindow):
         data = item.data(0, C.Qt.ItemDataRole.UserRole)
         if data and data[0] == "page" and data[1] != self.doc["page"]:
             self.open_page(data[1])
+        elif data and data[0] == "page":
+            if self.current_lot is not None:
+                self.current_lot = None
+                self.variant = self.active().get("active_variant", 0)
+                self.refresh_tree()
+                self.request_preview()
         elif data and data[0] == "lot":
             self.current_lot = data[1]
             lot = self.selected_lot()
             if lot:
                 self.canvas.mark_polygon(lot["vertices"])
                 self.wall_rule.setCurrentIndex(max(0, self.wall_rule.findData(lot.get("wall", "axis"))))
+                self.variant = lot.get("active_variant", 0)
+                self.refresh_tree()
                 self.update_lot_area()
+                self.request_preview()
 
     def layer_changed(self, item, _column):
         data = item.data(0, C.Qt.ItemDataRole.UserRole)
@@ -749,8 +826,12 @@ class Studio(W.QMainWindow):
 
     def render_args(self):
         active = self.active()
+        lot = self.selected_lot()
+        layout = self.current_variants()[self.variant]
         return {**self.doc, "design": self.project["design_code"], "assignments": active["assignments"],
-                "overrides": active["overrides"], "variant": active["variants"][self.variant]["overrides"]}
+                "overrides": active["overrides"], "variant": layout["overrides"],
+                "layout_variant": layout if lot else None, "layout_lot": lot,
+                "scale": active["scale_mm_per_pt"], "library": self.project.get("library", {})}
 
     def request_preview(self, fit=False):
         if not self.doc:
@@ -783,7 +864,9 @@ class Studio(W.QMainWindow):
             self.canvas.setSceneRect(C.QRectF(x0, y0, x1-x0, y1-y0))
             if fit:
                 self.fit()
-            self.statusBar().showMessage(f"Лист {self.doc['page']} · {len(self.doc['objects'])} векторных объектов")
+            collisions = result.get("variant_review", {}).get("furniture", {}).get("collisions", [])
+            warning = f" · пересечения мебели: {len(collisions)}" if collisions else ""
+            self.statusBar().showMessage(f"Лист {self.doc['page']} · {len(self.doc['objects'])} векторных объектов{warning}")
             if self.open_started is not None:
                 record("ui.open_to_first_preview", (time.perf_counter() - self.open_started) * 1000)
                 self.open_started = None
@@ -837,6 +920,19 @@ class Studio(W.QMainWindow):
     def pick(self, at):
         if not self.doc:
             return
+        if self.furniture_move:
+            variant, identifier = self.furniture_move
+            self.furniture_move = None
+            self.move_furniture(variant, identifier, [at.x(), at.y()])
+            return
+        if self.place_block:
+            block, self.place_block = self.place_block, None
+            self.drop_furniture(block, [at.x(), at.y()])
+            return
+        if self.mark_symbol:
+            kind, self.mark_symbol = self.mark_symbol, None
+            self.edit_annotation("symbols", {"kind": kind, "at": [at.x(), at.y()], "confirmed": True})
+            return
         if self.candidates:
             hits = [item for item in self.candidates if G.QPolygonF([
                 C.QPointF(*p) for p in item["vertices"]]).containsPoint(at, C.Qt.FillRule.OddEvenFill)]
@@ -868,7 +964,7 @@ class Studio(W.QMainWindow):
         self.edited.addItem("Выбрать из списка", None)
         if self.doc:
             active = self.active()
-            keys = set(active["assignments"]) | set(active["overrides"]) | set(active["variants"][self.variant]["overrides"])
+            keys = set(active["assignments"]) | set(active["overrides"]) | set(self.current_variants()[self.variant]["overrides"])
             for key in sorted(keys):
                 self.edited.addItem(key.removeprefix("psobj-")[:12], key)
         self.edited.blockSignals(False)
@@ -883,7 +979,7 @@ class Studio(W.QMainWindow):
         style = dict(categories.get(name, {}))
         if self.selected and not self.category_scope.isChecked():
             style.update(self.active()["overrides"].get(self.selected, {}))
-            style.update(self.active()["variants"][self.variant]["overrides"].get(self.selected, {}))
+            style.update(self.current_variants()[self.variant]["overrides"].get(self.selected, {}))
         for key, widget in self.controls.items():
             widget.blockSignals(True)
             if key in {"stroke", "fill"}:
@@ -947,7 +1043,7 @@ class Studio(W.QMainWindow):
             key = self.active()["assignments"].get(self.selected)
             categories = self.project["design_code"]["categories"]
             return (categories, key) if key in categories else (None, None)
-        overrides = self.active()["variants"][self.variant]["overrides"] if self.variant else self.active()["overrides"]
+        overrides = self.current_variants()[self.variant]["overrides"] if self.variant else self.active()["overrides"]
         return overrides, self.selected
 
     def set_style(self, key, value):
@@ -1000,7 +1096,9 @@ class Studio(W.QMainWindow):
         data = self.active()
         stages = (("Импорт", True), ("Очистка", data.get("cleanup_reviewed") or bool(data["hidden"])),
                   ("Оформление", bool(data["assignments"])), ("Лоты", bool(data["lots"])),
-                  ("Варианты", len(data["variants"]) > 1), ("Экспорт", bool(data.get("exports"))))
+                  ("Варианты", len(data["variants"]) > 1 or any(
+                      variant.get("annotations") or variant.get("placements") for lot in data["lots"]
+                      for variant in lot.get("variants", []))), ("Экспорт", bool(data.get("exports"))))
         self.workflow.setText("   →   ".join(f"{title} {'✓' if done else '○'}" for title, done in stages))
 
     def begin_hide_area(self):
@@ -1149,6 +1247,7 @@ class Studio(W.QMainWindow):
                                        wall=wall, area_pt2=result["area_pt2"])
                     self.active()["lots"].append(created)
                     self.current_lot = created["id"]
+                    self.variant = 0
                 self.edit_lot = None
                 self.canvas.mark_polygon(result["vertices"])
                 self.mark_dirty()
@@ -1226,11 +1325,16 @@ class Studio(W.QMainWindow):
 
     def start_calibration(self):
         if self.doc:
+            self.measure_mode = "scale"
             self.clear_candidates()
             self.canvas.start_measurement()
             self.statusBar().showMessage("Укажите две точки с известным расстоянием.")
 
     def calibrated(self, positions):
+        if self.measure_mode == "dimension":
+            self.measure_mode = "scale"
+            self.edit_annotation("dimensions", {"points": positions, "confirmed": True})
+            return
         length = math.dist(*positions)
         if length <= 0.0001:
             self.problem("Выберите две разные точки.")
@@ -1266,7 +1370,7 @@ class Studio(W.QMainWindow):
     def change_variant(self, index):
         if self.doc and index >= 0:
             self.variant = index
-            self.active()["active_variant"] = index
+            (self.selected_lot() or self.active())["active_variant"] = index
             self.mark_dirty()
             self.properties()
             self.request_preview()
@@ -1276,12 +1380,206 @@ class Studio(W.QMainWindow):
             return
         name, ok = W.QInputDialog.getText(self, "Вариант", "Имя варианта")
         if ok and name.strip():
-            variants = self.active()["variants"]
+            variants = self.current_variants()
             variants.append({"name": name.strip(), "id": str(len(variants)), "overrides": {}})
             self.variant = len(variants) - 1
-            self.active()["active_variant"] = self.variant
+            (self.selected_lot() or self.active())["active_variant"] = self.variant
             self.refresh_tree()
             self.changed()
+
+    def variant_menu(self):
+        if not self.doc:
+            return
+        menu = W.QMenu(self)
+        menu.addAction("Импорт мебельного блока DXF", self.import_furniture)
+        menu.addAction("Поставить выбранную мебель", lambda: self.choose_furniture(self.library.currentItem()))
+        menu.addAction("Повернуть, копировать или выровнять мебель", self.edit_furniture)
+        menu.addSeparator()
+        menu.addAction("Размер по двум точкам", self.start_dimension)
+        menu.addAction("Метровая сетка", lambda: self.edit_annotation("grid", True))
+        menu.addAction("Масштабная линейка", lambda: self.edit_annotation("ruler", True))
+        menu.addAction("Высота потолка из CRM", self.select_ceiling)
+        menu.addAction("Инженерная отметка", self.choose_symbol)
+        menu.exec(G.QCursor.pos())
+
+    def layout_variant(self, kinds):
+        lot = self.selected_lot()
+        if not lot:
+            self.statusBar().showMessage("Сначала выберите подтверждённый лот в дереве.")
+            return None
+        if not self.active()["scale_mm_per_pt"]:
+            self.statusBar().showMessage("Сначала подтвердите масштаб по известному расстоянию.")
+            return None
+        variants = self.variants_for(lot)
+        current = variants[self.variant]
+        if current.get("kind") not in kinds:
+            self.statusBar().showMessage("Выберите нужный вариант в нижней панели.")
+            return None
+        return current
+
+    def start_dimension(self):
+        if self.layout_variant({"B"}):
+            self.measure_mode = "dimension"
+            self.canvas.start_measurement()
+            self.statusBar().showMessage("Укажите две точки для размера.")
+
+    def edit_annotation(self, key, value):
+        variant = self.layout_variant({"B"})
+        if not variant:
+            return
+        settings = variant.get("annotations", {}).copy()
+        if key in {"dimensions", "symbols"}:
+            settings[key] = [*settings.get(key, []), value]
+        elif key == "grid":
+            settings[key] = {"origin": self.selected_lot()["vertices"][0]} if key not in settings else None
+            if settings[key] is None:
+                del settings[key]
+        elif key == "ruler":
+            settings[key] = not settings.get(key, False)
+        else:
+            settings[key] = value
+        generation = self.generation
+
+        def accepted(_):
+            if generation == self.generation:
+                self.record_edit(variant, "annotations", settings, "Обновить размерный вариант")
+
+        self.worker.submit("validate_variant", {"lot": self.selected_lot(), "variant": {**variant, "annotations": settings},
+                                               "scale": self.active()["scale_mm_per_pt"]}, accepted)
+
+    def choose_symbol(self):
+        if not self.layout_variant({"B"}):
+            return
+        symbols = {"Вода": "water", "Вентиляция": "ventilation", "Электрика": "power"}
+        name, ok = W.QInputDialog.getItem(self, "Подтвердить обозначение", "Тип", list(symbols), editable=False)
+        if ok:
+            self.mark_symbol = symbols[name]
+            self.statusBar().showMessage("Укажите подтверждённую точку размещения обозначения.")
+
+    def select_ceiling(self):
+        if not self.layout_variant({"B"}):
+            return
+        lot = self.selected_lot()
+        fields = (lot.get("crm") or {}).get("crm", {}).get("fields", {})
+        allowed = [key for key, value in fields.items() if type(value) in (int, float) and value > 0]
+        if not allowed:
+            self.statusBar().showMessage("Возьмите подтверждённое числовое поле из CRM.")
+            return
+        field, ok = W.QInputDialog.getItem(self, "Высота потолка", "Поле CRM", allowed, editable=False)
+        if ok:
+            unit, ok = W.QInputDialog.getItem(self, "Высота потолка", "Единицы поля", ["m", "mm"], editable=False)
+            if ok:
+                self.edit_annotation("ceiling", {"field": field, "unit": unit, "at": lot["vertices"][0]})
+
+    def import_furniture(self):
+        if not self.project:
+            return
+        path, _ = W.QFileDialog.getOpenFileName(self, "Выберите DXF с мебельными блоками", filter="DXF (*.dxf)")
+        if path:
+            self.worker.submit("furniture_inspect", {"path": path}, lambda entries: self.confirm_furniture(path, entries))
+
+    def confirm_furniture(self, path, entries):
+        if not entries:
+            self.statusBar().showMessage("В DXF не найдены размерные мебельные блоки.")
+            return
+        rows = {}
+        for entry in entries:
+            x0, y0, x1, y1 = entry["bounds_mm"]
+            rows[f"{entry['name']} · {x1-x0:g} × {y1-y0:g} мм"] = entry
+        name, ok = W.QInputDialog.getItem(self, "Подтвердить габариты блока", "Блок DXF", list(rows), editable=False)
+        if ok:
+            self.worker.submit("furniture_import", {"path": path, "entry": rows[name]}, self.save_furniture)
+
+    def save_furniture(self, blocks):
+        library = self.project.setdefault("library", {})
+        self.record_edit(self.project, "library", {**library, **blocks}, "Импортировать мебельный блок")
+        self.refresh_library()
+
+    def refresh_library(self):
+        self.library.clear()
+        for key, block in (self.project or {}).get("library", {}).items():
+            item = W.QListWidgetItem(block["dxf_block"], self.library)
+            item.setData(C.Qt.ItemDataRole.UserRole, key)
+
+    def choose_furniture(self, item):
+        if item and self.layout_variant({"V1", "V2"}):
+            self.place_block = item.data(C.Qt.ItemDataRole.UserRole)
+            self.statusBar().showMessage("Щёлкните на плане или перетащите блок из библиотеки.")
+
+    def drop_furniture(self, block, at):
+        variant = self.layout_variant({"V1", "V2"})
+        if not variant or block not in self.project.get("library", {}):
+            return
+        placement = {"id": uuid4().hex[:8], "block": block, "at": at, "rotation_deg": 0}
+        self.record_edit(variant, "placements", [*variant.get("placements", []), placement], "Поставить мебель")
+
+    def edit_furniture(self):
+        variant = self.layout_variant({"V1", "V2"})
+        if not variant or not variant.get("placements"):
+            return
+        placements = [dict(item) for item in variant["placements"]]
+        names = {f"{self.project['library'][item['block']]['dxf_block']} · {item['id']}": item
+                 for item in placements}
+        label, ok = W.QInputDialog.getItem(self, "Мебель в варианте", "Объект", list(names), editable=False)
+        if not ok:
+            return
+        item = names[label]
+        action, ok = W.QInputDialog.getItem(self, "Изменить мебель", "Действие",
+                         ["Повернуть", "Копировать", "Переместить", "Выровнять по X первого блока",
+                          "Сгруппировать с другим блоком", "Разгруппировать", "Удалить"], editable=False)
+        if not ok:
+            return
+        if action == "Повернуть":
+            angle, ok = W.QInputDialog.getDouble(self, "Поворот", "Градусы", item["rotation_deg"], -360, 360, 1)
+            if not ok:
+                return
+            item["rotation_deg"] = angle
+        elif action == "Копировать":
+            x, y = item["at"]
+            placements.append({**item, "id": uuid4().hex[:8], "at": [x+12, y]})
+        elif action == "Удалить":
+            placements.remove(item)
+        elif action == "Переместить":
+            self.furniture_move = (variant, item["id"])
+            self.statusBar().showMessage("Укажите новое положение мебели или её группы.")
+            return
+        elif action == "Сгруппировать с другим блоком":
+            peers = {name: peer for name, peer in names.items() if peer["id"] != item["id"]}
+            if not peers:
+                return
+            name, ok = W.QInputDialog.getItem(self, "Группировка", "Объект группы", list(peers), editable=False)
+            if not ok:
+                return
+            peer = peers[name]
+            previous = {group for group in (peer.get("group"), item.get("group")) if group}
+            group = peer.get("group") or item.get("group") or uuid4().hex[:8]
+            for member in placements:
+                if member["id"] in {item["id"], peer["id"]} or member.get("group") in previous:
+                    member["group"] = group
+        elif action == "Разгруппировать":
+            group = item.get("group")
+            if group:
+                for member in placements:
+                    if member.get("group") == group:
+                        member.pop("group", None)
+        else:
+            item["at"] = [placements[0]["at"][0], item["at"][1]]
+        self.record_edit(variant, "placements", placements, "Изменить мебель")
+
+    def move_furniture(self, variant, identifier, at):
+        current = self.layout_variant({"V1", "V2"})
+        if current is not variant:
+            return
+        placements = [dict(item) for item in variant.get("placements", [])]
+        origin = next((item for item in placements if item["id"] == identifier), None)
+        if origin is None:
+            return
+        group = origin.get("group")
+        dx, dy = at[0] - origin["at"][0], at[1] - origin["at"][1]
+        for item in placements:
+            if item["id"] == identifier or (group and item.get("group") == group):
+                item["at"] = [item["at"][0]+dx, item["at"][1]+dy]
+        self.record_edit(variant, "placements", placements, "Переместить мебель")
 
     def ask_save(self):
         if not self.project:

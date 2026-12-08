@@ -81,9 +81,15 @@ def floor(project, page):
         "exports": []})
 
 
+def make_variants():
+    return [{"id": key, "kind": key, "name": title, "overrides": {}}
+            for key, title in (("A", "A · Пустая"), ("B", "B · Размеры"),
+                               ("V1", "C · Мебель V1"), ("V2", "D · Мебель V2"))]
+
+
 def make_lot(id, name, vertices, *, wall="axis", area_pt2=None):
     return {"id": id, "name": name, "vertices": vertices, "confirmed": True,
-            "wall": wall, "area_pt2": area_pt2, "crm": None, "variants": [], "exports": []}
+            "wall": wall, "area_pt2": area_pt2, "crm": None, "variants": make_variants(), "exports": []}
 
 
 def write_project(path, model, source, geometry):

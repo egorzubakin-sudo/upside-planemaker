@@ -255,9 +255,11 @@ def plan_svg(request, lot=None, *, verify=False, viewport=None):
 
 
 def preview_identity(request):
-    return cache_key(1, cairo_version(), request["svg_sha256"], request["design"], request["assignments"],
+    return cache_key(2, cairo_version(), request["svg_sha256"], request["design"], request["assignments"],
                      request["overrides"], request["variant"], request.get("preview_lot"),
-                     request.get("viewport"), request.get("dpi", 84))
+                     request.get("viewport"), request.get("dpi", 84),
+                     request.get("layout_variant"), request.get("layout_lot"), request.get("scale"),
+                     request.get("library"))
 
 
 def cairo_version():
@@ -275,11 +277,16 @@ def render_preview(request):
     key = preview_identity(request)
     folder = cache_dir() / "previews"
     filename = folder / f"{key}.png"
+    sidecar = folder / f"{key}.json"
     if filename.is_file():
         with measure("document.preview_cache_hit", page=request["page"]):
-            return {"png": str(filename), "rect": bounds}
+            return {"png": str(filename), "rect": bounds,
+                    "variant_review": json.loads(sidecar.read_bytes()) if sidecar.is_file() else {}}
+    details = {}
     with measure("document." + ("viewport_render" if viewport else "preview_render"), page=request["page"]):
-        pristine = not any(request[k] for k in ("assignments", "overrides", "variant"))
+        layout = request.get("layout_variant") or {}
+        additions = layout.get("annotations") or layout.get("placements")
+        pristine = not additions and not any(request[k] for k in ("assignments", "overrides", "variant"))
         if pristine and lot is None:
             source = read_source(request["source_copy"])
             doc = native_document(source, request["hidden"])
@@ -289,13 +296,21 @@ def render_preview(request):
             data = raster.tobytes("png")
         else:
             svg = plan_svg(request, lot, viewport=viewport)
+            if additions:
+                from .editor_variants import variant_svg
+
+                svg, details = variant_svg(svg, request.get("layout_lot") or lot, layout,
+                                           request.get("scale"), request.get("library", {}))
             data = cairosvg.svg2png(bytestring=svg, dpi=dpi, background_color="white")
+        if details:
+            atomic_write(sidecar, json.dumps(details).encode())
         atomic_write(filename, data)
         # Keep a rolling window of cache files. The newest files are always retained.
         previews = sorted(folder.glob("*.png"), key=lambda path: path.stat().st_mtime, reverse=True)
         for old in previews[256:]:
             old.unlink(missing_ok=True)
-    return {"png": str(filename), "rect": bounds}
+            old.with_suffix(".json").unlink(missing_ok=True)
+    return {"png": str(filename), "rect": bounds, "variant_review": details}
 
 
 def picking_index(request):
@@ -365,15 +380,23 @@ def export_selection(request):
                 qa_error = str(error)
         for number, target in enumerate(options["targets"], 1):
             lot = target["lot"]
-            svg, svg_error = None, None
+            svg, svg_error, details = None, None, {}
             try:
                 if lot and lot.get("confirmed") is not True:
                     raise ValueError("Подтвердите границу лота.")
                 svg = plan_svg({**request, "variant": target["variant"]}, lot, verify=True)
+                if target.get("layout_variant"):
+                    from .editor_variants import variant_svg
+
+                    svg, details = variant_svg(svg, lot, target["layout_variant"], request.get("scale"),
+                                               request.get("library", {}))
             except Exception as error:
                 svg_error = str(error)
             for fmt in options["formats"]:
-                record = {"target": target["name"], "format": fmt}
+                record = {"target": target["name"], "format": fmt,
+                          "lot_id": lot.get("id") if lot else None,
+                          "variant_id": (target.get("layout_variant") or {}).get("id"),
+                          "variant_review": details}
                 try:
                     with measure("export." + fmt, page=request["page"]):
                         if svg_error or (qa_error and fmt in {"svg", "pdf"}):
@@ -496,6 +519,19 @@ def dispatch(command, args):
         return cleanup_choices(args)
     if command == "similar":
         return similar_objects(args)
+    if command == "validate_variant":
+        from .editor_variants import variant_svg
+
+        return variant_svg(b'<svg xmlns="http://www.w3.org/2000/svg"/>', args["lot"], args["variant"],
+                           args["scale"], args.get("library", {}))[1]
+    if command == "furniture_inspect":
+        from .editor_variants import furniture_entries
+
+        return furniture_entries(load(args["path"]))
+    if command == "furniture_import":
+        from .editor_variants import load_furniture_entry
+
+        return load_furniture_entry(load(args["path"]), args["entry"])
     if command == "crm_inspect":
         from .source import inspect
 

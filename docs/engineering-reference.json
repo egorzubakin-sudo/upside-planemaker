@@ -96,5 +96,22 @@
       "The 5-minute operator target has not been measured in a timed acceptance.",
       "Commercial CRM and furniture source files are not included with the pilot."
     ]
+  },
+  "variants_fixture": {
+    "source_geometry": "real pilot PDF 3.К.24",
+    "scale": "synthetic QA 40 mm/pt",
+    "furniture": "synthetic DXF fixture",
+    "distinct_variants": [
+      "A",
+      "B",
+      "V1",
+      "V2"
+    ],
+    "verified_export_files": 12,
+    "limitations": [
+      "Production scale, furniture and CRM have not been accepted on this pilot.",
+      "Export window is scoped to one floor. Public vector containment and AI remain unavailable.",
+      "Furniture transfer remains available through the existing CLI."
+    ]
   }
 }
