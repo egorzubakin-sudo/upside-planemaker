@@ -1,4 +1,5 @@
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -27,6 +28,26 @@ class EditorProjectTests(unittest.TestCase):
                 archive.writestr("../foreign.svg", "<svg/>")
             with self.assertRaisesRegex(ValueError, "Недопустимый"):
                 read_project(path)
+
+    def test_legacy_project_migrates_without_changing_lot_geometry(self):
+        source = b"v1-source"
+        model = new_project("Test.pdf", hashlib.sha256(source).hexdigest())
+        first = floor(model, 1)
+        first["lots"].append({"name": "A", "vertices": [[1, 1], [3, 1], [3, 3]], "confirmed": True})
+        model["floors"] = model.pop("building")["floors"]
+        model["version"] = 1
+        with tempfile.TemporaryDirectory() as output:
+            path = Path(output, "example.psplan")
+            with ZipFile(path, "w") as archive:
+                archive.writestr("source.pdf", source)
+                archive.writestr("project.json", json.dumps(model))
+            restored, original, _ = read_project(path)
+            self.assertEqual(restored["version"], 2)
+            self.assertEqual(original, source)
+            lot = floor(restored, 1)["lots"][0]
+            self.assertEqual(lot["vertices"], first["lots"][0]["vertices"])
+            self.assertEqual(lot["id"], "lot-1")
+            self.assertIsNone(lot["crm"])
 
     def test_style_keeps_geometry_and_moves_object_between_clipped_groups(self):
         base = ET.fromstring('''<svg xmlns="http://www.w3.org/2000/svg"><defs/>

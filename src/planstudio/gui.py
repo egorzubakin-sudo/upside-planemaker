@@ -11,23 +11,33 @@ from .performance import measure, record
 with measure("ui.import.qt"):
     from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
-from .editor_project import check_style, design_code, floor, new_project
+from .editor_project import check_style, design_code, floor, make_lot, new_project
+from .editor_theme import STYLE
+from .performance import cache_dir
+from uuid import uuid4
 
-CSS = """
-QMainWindow, QDialog { background: #f5f7fa; color: #17273a; }
-QFrame#sidebar, QFrame#inspector { background: #ffffff; }
-QLabel#heading { font-size: 15px; font-weight: 700; color: #17273a; }
-QLabel#brand { padding: 0 15px; font-size: 17px; font-weight: 700; color: #043e50; }
-QToolBar { background: #ffffff; border: 0; border-bottom: 1px solid #dfe6ee; spacing: 9px; padding: 8px; }
-QToolButton, QPushButton { padding: 6px 10px; }
-QPushButton#primary { background: #086c9a; color: white; border: 0; border-radius: 5px; }
-QPushButton#primary:disabled { background: #8098a6; }
-QTreeWidget { border: 1px solid #e4e9ef; padding: 4px; outline: 0; }
-QTreeWidget::item { min-height: 27px; }
-QTreeWidget::item:selected { background: #e0eff8; color: #103f58; }
-QGraphicsView { border: 0; background: #dde4ec; }
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { padding: 4px; }
-"""
+MISSING = object()
+
+
+class MappingEdit(G.QUndoCommand):
+    def __init__(self, mapping, key, value, title, changed):
+        super().__init__(title)
+        self.mapping, self.key, self.after = mapping, key, value
+        self.before = mapping.get(key, MISSING)
+        self.changed = changed
+
+    def apply(self, value):
+        if value is MISSING:
+            self.mapping.pop(self.key, None)
+        else:
+            self.mapping[self.key] = value
+        self.changed()
+
+    def undo(self):
+        self.apply(self.before)
+
+    def redo(self):
+        self.apply(self.after)
 
 
 class Worker(C.QObject):
@@ -318,7 +328,7 @@ class Studio(W.QMainWindow):
         self.launched = launched
         self.setWindowTitle("UPSIDE Plan Studio")
         self.resize(1400, 840)
-        self.setStyleSheet(CSS)
+        self.setStyleSheet(STYLE)
         self.worker = Worker(self)
         self.worker.problem.connect(self.problem)
         self.source = None
@@ -330,6 +340,12 @@ class Studio(W.QMainWindow):
         self.geometry = {}
         self.generation = 0
         self.dirty = False
+        self.edit_revision = 0
+        self.recovery_id = uuid4().hex[:12]
+        self.undo = G.QUndoStack(self)
+        self.undo.setUndoLimit(80)
+        self.autosave_timer = C.QTimer(self, interval=2200, singleShot=True)
+        self.autosave_timer.timeout.connect(self.autosave)
         self.base_item = None
         self.detail_item = None
         self.pending_visibility = None
@@ -359,11 +375,29 @@ class Studio(W.QMainWindow):
         brand = W.QLabel("UPSIDE  /  Plan Studio")
         brand.setObjectName("brand")
         bar.addWidget(brand)
-        for label, action in (("Открыть PDF", self.ask_pdf), ("Открыть проект", self.ask_project),
-                              ("Сохранить проект", self.ask_save), ("Вписать", self.fit),
-                              ("Контур лота", self.begin_lot), ("Завершить контур", self.finish_lot),
-                              ("Дизайн-код", self.design_menu), ("Экспорт", self.export_dialog)):
-            bar.addAction(label, action)
+        entries = (
+            ("Открыть PDF", self.ask_pdf, "Ctrl+O"),
+            ("Открыть проект", self.ask_project, "Ctrl+Shift+O"),
+            ("Сохранить проект", self.ask_save, "Ctrl+S"),
+            ("Восстановить", self.ask_recovery, ""),
+            ("Вписать", self.fit, "0"),
+            ("Контур лота", self.begin_lot, "L"),
+            ("Завершить контур", self.finish_lot, "Return"),
+            ("Дизайн-код", self.design_menu, ""),
+            ("Экспорт", self.export_dialog, "Ctrl+E"),
+        )
+        for label, callback, shortcut in entries:
+            action = bar.addAction(label, callback)
+            if shortcut:
+                action.setShortcut(G.QKeySequence(shortcut))
+        bar.addSeparator()
+        undo = self.undo.createUndoAction(self, "Отмена")
+        undo.triggered.connect(self.properties)
+        undo.setShortcut(G.QKeySequence.StandardKey.Undo)
+        redo = self.undo.createRedoAction(self, "Повтор")
+        redo.triggered.connect(self.properties)
+        redo.setShortcut(G.QKeySequence.StandardKey.Redo)
+        bar.addActions([undo, redo])
 
     def panel(self, name, title):
         frame = W.QFrame()
@@ -376,8 +410,11 @@ class Studio(W.QMainWindow):
         return frame, layout
 
     def workspace(self):
-        split = W.QSplitter(C.Qt.Orientation.Horizontal)
-        self.setCentralWidget(split)
+        center = W.QWidget()
+        central_layout = W.QVBoxLayout(center)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(3)
+        self.setCentralWidget(center)
         left, projects = self.panel("sidebar", "Проект")
         self.tree = W.QTreeWidget()
         self.tree.setHeaderHidden(True)
@@ -394,17 +431,20 @@ class Studio(W.QMainWindow):
         projects.addWidget(self.scale)
         self.variants = W.QComboBox()
         self.variants.currentIndexChanged.connect(self.change_variant)
-        projects.addWidget(W.QLabel("Вариант"))
-        projects.addWidget(self.variants)
-        add = W.QPushButton("Новый вариант")
-        add.clicked.connect(self.new_variant)
-        projects.addWidget(add)
-        split.addWidget(left)
+        self.add_panel("Проект", left, C.Qt.DockWidgetArea.LeftDockWidgetArea, 235)
         self.canvas = Canvas()
         self.canvas.select_at.connect(self.pick)
         self.canvas.view_changed.connect(self.schedule_detail)
         self.canvas.polygon_done.connect(self.add_lot)
-        split.addWidget(self.canvas)
+        central_layout.addWidget(self.canvas, 1)
+        bottom = W.QHBoxLayout()
+        bottom.setContentsMargins(10, 4, 10, 4)
+        bottom.addWidget(W.QLabel("Вариант планировки"))
+        bottom.addWidget(self.variants, 1)
+        add = W.QPushButton("Новый вариант")
+        add.clicked.connect(self.new_variant)
+        bottom.addWidget(add)
+        central_layout.addLayout(bottom)
         right, properties = self.panel("inspector", "Свойства")
         self.selection = W.QLabel("Выберите графический объект на плане")
         self.selection.setWordWrap(True)
@@ -451,9 +491,15 @@ class Studio(W.QMainWindow):
         reset.clicked.connect(self.reset_style)
         properties.addWidget(reset)
         properties.addStretch(1)
-        split.addWidget(right)
-        split.setSizes([255, 850, 300])
-        split.setStretchFactor(1, 1)
+        self.add_panel("Свойства", right, C.Qt.DockWidgetArea.RightDockWidgetArea, 290)
+
+    def add_panel(self, name, body, area, width):
+        dock = W.QDockWidget(name, self)
+        dock.setObjectName(name)
+        dock.setFeatures(W.QDockWidget.DockWidgetFeature.DockWidgetMovable)
+        body.setMinimumWidth(width)
+        dock.setWidget(body)
+        self.addDockWidget(area, dock)
 
     def problem(self, message):
         self.statusBar().showMessage(message)
@@ -470,6 +516,9 @@ class Studio(W.QMainWindow):
                 self.open_pdf(path)
 
     def open_pdf(self, path):
+        self.autosave_timer.stop()
+        self.undo.clear()
+        self.recovery_id = uuid4().hex[:12]
         self.source, self.project, self.project_path = path, None, None
         self.doc, self.geometry, self.dirty = None, {}, False
         self.canvas.scene_ref.clear()
@@ -509,7 +558,7 @@ class Studio(W.QMainWindow):
         self.variant = min(self.active().get("active_variant", 0), len(self.active()["variants"]) - 1)
         if visibility is not None:
             self.active()["hidden"] = visibility
-            self.dirty = True
+            self.mark_dirty()
         self.geometry[result["key"]] = result["base"]
         self.refresh_tree()
         self.properties()
@@ -524,8 +573,11 @@ class Studio(W.QMainWindow):
         self.scale.blockSignals(True)
         self.variants.blockSignals(True)
         top = W.QTreeWidgetItem(self.tree, [self.project["source"]["name"]])
+        building = W.QTreeWidgetItem(top, [self.project["building"]["name"] or "Здание"])
+        building.setExpanded(True)
         for number in range(1, self.doc["pages"] + 1):
-            item = W.QTreeWidgetItem(top, [f"Лист {number}"])
+            name = self.project["building"]["floors"].get(str(number), {}).get("name", f"Лист {number}")
+            item = W.QTreeWidgetItem(building, [name])
             item.setData(0, C.Qt.ItemDataRole.UserRole, ("page", number))
             if number == self.doc["page"]:
                 layers = W.QTreeWidgetItem(item, ["Слои"])
@@ -713,42 +765,50 @@ class Studio(W.QMainWindow):
         self.selected = self.edited.itemData(index)
         self.properties()
 
+    def record_edit(self, mapping, key, value, title):
+        if mapping.get(key, MISSING) != value:
+            self.undo.push(MappingEdit(mapping, key, value, title, self.changed))
+
     def assign_category(self):
         if not self.selected:
             return
         name = self.category.currentText().strip()
-        if name:
-            self.project["design_code"]["categories"].setdefault(name, {})
-            self.active()["assignments"][self.selected] = name
+        categories = self.project["design_code"]["categories"]
+        if name and name not in categories:
+            self.undo.beginMacro("Создать и назначить категорию")
+            try:
+                self.record_edit(categories, name, {}, "Создать категорию")
+                self.record_edit(self.active()["assignments"], self.selected, name, "Назначить категорию")
+            finally:
+                self.undo.endMacro()
         else:
-            self.active()["assignments"].pop(self.selected, None)
-        self.changed()
+            self.record_edit(self.active()["assignments"], self.selected, name or MISSING, "Назначить категорию")
         self.properties()
 
     def style_target(self):
         if self.category_scope.isChecked():
-            name = self.active()["assignments"].get(self.selected)
-            return self.project["design_code"]["categories"].get(name)
+            key = self.active()["assignments"].get(self.selected)
+            categories = self.project["design_code"]["categories"]
+            return (categories, key) if key in categories else (None, None)
         overrides = self.active()["variants"][self.variant]["overrides"] if self.variant else self.active()["overrides"]
-        return overrides.setdefault(self.selected, {})
+        return overrides, self.selected
 
     def set_style(self, key, value):
         if not self.selected:
             return
-        if key in {"stroke", "fill"} and not value.strip():
-            target = self.style_target()
-            if target is not None:
-                target.pop(key, None)
-                self.changed()
+        mapping, selected = self.style_target()
+        if mapping is None:
             return
-        try:
-            check_style({key: value})
-        except ValueError:
-            return  # A partially typed HEX value is not a committed edit.
-        target = self.style_target()
-        if target is not None:
-            target[key] = value
-            self.changed()
+        changed = dict(mapping.get(selected, {}))
+        if key in {"stroke", "fill"} and not value.strip():
+            changed.pop(key, None)
+        else:
+            try:
+                check_style({key: value})
+            except ValueError:
+                return
+            changed[key] = value
+        self.record_edit(mapping, selected, changed, "Изменить стиль")
 
     def choose_color(self, key):
         selected = W.QColorDialog.getColor(parent=self)
@@ -758,14 +818,18 @@ class Studio(W.QMainWindow):
 
     def reset_style(self):
         if self.selected:
-            target = self.style_target()
-            if target is not None:
-                target.clear()
-                self.changed()
+            mapping, selected = self.style_target()
+            if mapping is not None:
+                self.record_edit(mapping, selected, {}, "Сбросить стиль")
                 self.properties()
 
-    def changed(self):
+    def mark_dirty(self):
         self.dirty = True
+        self.edit_revision += 1
+        self.autosave_timer.start()
+
+    def changed(self):
+        self.mark_dirty()
         self.worker.cancel("preview")
         self.worker.cancel("detail")
         self.clear_detail()
@@ -786,8 +850,8 @@ class Studio(W.QMainWindow):
 
             def confirmed(_):
                 if generation == self.generation:
-                    self.active()["lots"].append({"name": name.strip(), "vertices": vertices, "confirmed": True})
-                    self.dirty = True
+                    self.active()["lots"].append(make_lot(uuid4().hex[:12], name.strip(), vertices))
+                    self.mark_dirty()
                     self.refresh_tree()
 
             self.worker.submit("validate_lot", {"vertices": vertices, "rect": self.doc["rect"]}, confirmed)
@@ -797,13 +861,13 @@ class Studio(W.QMainWindow):
             scale = self.scale.value() or None
             if scale != self.active()["scale_mm_per_pt"]:
                 self.active()["scale_mm_per_pt"] = scale
-                self.dirty = True
+                self.mark_dirty()
 
     def change_variant(self, index):
         if self.doc and index >= 0:
             self.variant = index
             self.active()["active_variant"] = index
-            self.dirty = True
+            self.mark_dirty()
             self.properties()
             self.request_preview()
 
@@ -828,14 +892,52 @@ class Studio(W.QMainWindow):
         if path:
             self.save_project(path)
 
+    def save_task(self, path):
+        return {"path": str(path), "source": self.source, "model": self.project, "geometry": self.geometry}
+
+    def recovery_path(self):
+        directory = cache_dir() / "recovery"
+        return directory / f"{self.project['source']['sha256'][:12]}-{self.recovery_id}.psplan"
+
+    def autosave(self):
+        if not self.project or not self.doc or not self.dirty:
+            return
+        path = self.recovery_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            self.statusBar().showMessage(str(error))
+            return
+        self.worker.submit("save", self.save_task(path), lambda _: None,
+                           self.statusBar().showMessage, lane="autosave")
+
+    def ask_recovery(self):
+        if not self.confirm_discard():
+            return
+        folder = cache_dir() / "recovery"
+        path, _ = W.QFileDialog.getOpenFileName(self, "Восстановить автосохранённый проект",
+                                               str(folder), "Plan Studio (*.psplan)")
+        if path:
+            self.open_project(path, recovery=True)
+
     def save_project(self, path):
         if not Path(path).suffix:
             path += ".psplan"
-        self.worker.submit("save", {"path": path, "source": self.source, "model": self.project,
-                                    "geometry": self.geometry}, lambda _: self.saved(path))
+        revision = self.edit_revision
+        identity = self.recovery_id
+        scratch = self.recovery_path()
+        self.worker.cancel("autosave")
+        self.worker.submit("save", self.save_task(path),
+                           lambda _: self.saved(path, revision, identity, scratch))
 
-    def saved(self, path):
-        self.project_path, self.dirty = path, False
+    def saved(self, path, revision, identity, scratch):
+        if identity != self.recovery_id:
+            return
+        self.project_path = path
+        if revision == self.edit_revision:
+            self.dirty = False
+            self.autosave_timer.stop()
+            scratch.unlink(missing_ok=True)
         self.statusBar().showMessage("Проект сохранён")
 
     def ask_project(self):
@@ -844,10 +946,15 @@ class Studio(W.QMainWindow):
             if path:
                 self.open_project(path)
 
-    def open_project(self, path):
+    def open_project(self, path, recovery=False):
+        self.autosave_timer.stop()
+
         def restored(data):
-            self.source, self.project, self.project_path = data["source"], data["model"], path
-            self.geometry, self.dirty = data["geometry"], False
+            self.undo.clear()
+            self.recovery_id = uuid4().hex[:12]
+            self.source, self.project = data["source"], data["model"]
+            self.project_path = None if recovery else path
+            self.geometry, self.dirty = data["geometry"], recovery
             self.canvas.scene_ref.clear()
             self.canvas.mark = self.base_item = self.detail_item = None
             self.open_page(self.project["active_page"])

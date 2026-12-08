@@ -75,6 +75,11 @@ studio.controls["fill"].textEdited.emit("#29acaa")
 studio.controls["opacity"].setValue(0.8)
 studio.controls["width"].setValue(1.2)
 studio.controls["order"].setValue(2)
+if hasattr(studio, "undo"):
+    studio.undo.undo()
+    assert "order" not in studio.project["design_code"]["categories"]["Архитектура • проверка"]
+    studio.undo.redo()
+    assert studio.project["design_code"]["categories"]["Архитектура • проверка"]["order"] == 2
 studio.category_scope.setChecked(False)
 for coordinates in ((25, 82), (27, 105), (68, 51), (75, 58)):
     click(studio.canvas, coordinates)
@@ -91,6 +96,16 @@ with patch.object(W.QInputDialog, "getText", return_value=("Тестовый л�
     studio.finish_lot()
 wait(lambda: len(studio.active()["lots"]) == 1)
 path = str(output / "workflow.psplan")
+if hasattr(studio, "recovery_path"):
+    recovery_file = studio.recovery_path()
+    wait(recovery_file.is_file)
+    recovered = window()
+    recovered.open_project(str(recovery_file), recovery=True)
+    wait(lambda: recovered.doc and recovered.base_item is not None)
+    assert recovered.active()["lots"][0]["name"] == "Тестовый лот"
+    assert recovered.project_path is None
+    recovered.dirty = False
+    recovered.close()
 studio.save_project(path)
 wait(lambda: studio.project_path == path)
 

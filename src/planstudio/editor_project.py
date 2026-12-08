@@ -51,14 +51,33 @@ def check_style(style):
 
 
 def new_project(name, digest):
-    return {"format": FORMAT, "version": 1, "source": {"name": name, "sha256": digest},
-            "design_code": default_design(), "floors": {}, "active_page": 1}
+    return {"format": FORMAT, "version": 2, "source": {"name": name, "sha256": digest},
+            "design_code": default_design(), "building": {"id": "building-1", "name": "", "floors": {}},
+            "active_page": 1}
+
+
+def migrate(model):
+    if model.get("format") != FORMAT or model.get("version") not in {1, 2}:
+        raise ValueError("Неподдерживаемая версия проекта.")
+    if model["version"] == 1:
+        model["building"] = {"id": "building-1", "name": "", "floors": model.pop("floors")}
+        model["version"] = 2
+        for data in model["building"]["floors"].values():
+            for index, lot in enumerate(data["lots"], 1):
+                lot.update(id=f"lot-{index}", crm=None, variants=[], exports=[])
+    return model
 
 
 def floor(project, page):
-    return project["floors"].setdefault(str(page), {"hidden": [], "assignments": {},
-        "overrides": {}, "lots": [], "scale_mm_per_pt": None,
-        "variants": [{"id": "base", "name": "План", "overrides": {}}]})
+    return project["building"]["floors"].setdefault(str(page), {"name": f"Лист {page}",
+        "source_page": page, "hidden": [], "assignments": {}, "overrides": {}, "lots": [],
+        "scale_mm_per_pt": None, "variants": [{"id": "base", "name": "План", "overrides": {}}],
+        "exports": []})
+
+
+def make_lot(id, name, vertices):
+    return {"id": id, "name": name, "vertices": vertices, "confirmed": True,
+            "crm": None, "variants": [], "exports": []}
 
 
 def write_project(path, model, source, geometry):
@@ -99,8 +118,7 @@ def read_project(path):
         model = json.loads(package.read("project.json"))
         source = package.read("source.pdf")
         geometry = {Path(name).stem: package.read(name) for name in names if name.startswith("geometry/")}
-    if model.get("format") != FORMAT or model.get("version") != 1:
-        raise ValueError("Неподдерживаемая версия проекта.")
+    model = migrate(model)
     if model["source"]["sha256"] != hashlib.sha256(source).hexdigest():
         raise ValueError("Исходный PDF в проекте изменён.")
     design_code(model["design_code"])
