@@ -1,6 +1,7 @@
 """Bounded input loading and read-only source inspection."""
 from collections import Counter
 from dataclasses import dataclass
+from functools import cached_property
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path, PurePosixPath
@@ -37,7 +38,7 @@ class Source:
     name: str
     data: bytes
 
-    @property
+    @cached_property
     def digest(self):
         return sha256(self.data).hexdigest()
 

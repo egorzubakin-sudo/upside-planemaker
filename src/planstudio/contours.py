@@ -4,8 +4,9 @@ import math
 
 from PIL import ImageDraw
 import pymupdf as pdf
-from shapely import LineString, Polygon, box as shape_box, polygonize_full, unary_union
+from shapely import LineString, Polygon, STRtree, box as shape_box, polygonize_full, unary_union
 
+from .performance import measure
 from .render import image, region, view
 from .source import page_at
 
@@ -14,14 +15,40 @@ def rotated_points(page, points):
     return [tuple(pdf.Point(point) * page.rotation_matrix) for point in points]
 
 
+class ContourGeometry:
+    """Reusable drawing paths and display-space bounds for one PDF page."""
+
+    def __init__(self, page, *, indexed=False):
+        with measure("contours.extract", page=page.number + 1):
+            self.paths = page.get_drawings()
+            rotation = page.rotation_matrix
+            self.bounds = [tuple(path["rect"] * rotation) for path in self.paths]
+        self.index = None
+        if indexed:
+            with measure("contours.index", count=len(self.paths)):
+                self.index = STRtree([shape_box(*values) for values in self.bounds])
+
+    def query(self, rect):
+        indices = range(len(self.paths)) if self.index is None else sorted(self.index.query(shape_box(*rect)))
+        for index in indices:
+            a, b, c, d = self.bounds[index]
+            if not (c < rect.x0 or a > rect.x1 or d < rect.y0 or b > rect.y1):
+                yield self.paths[index]
+
+
 def suggest(source, number, hidden, box, layer_xrefs, minimum_area, preview_path=None):
-    if not math.isfinite(minimum_area) or minimum_area <= 0:
-        raise ValueError("Minimum candidate area must be positive in PDF points squared")
     with view(source, hidden) as doc:
         page = page_at(doc, number)
+        return suggest_page(source.digest, page, hidden, box, layer_xrefs, minimum_area, preview_path)
+
+
+def suggest_page(digest, page, hidden, box, layer_xrefs, minimum_area, preview_path=None, *, geometry=None):
+    if not math.isfinite(minimum_area) or minimum_area <= 0:
+        raise ValueError("Minimum candidate area must be positive in PDF points squared")
+    with measure("contours.suggest", page=page.number + 1):
         rect = region(page, box)
         bounds = shape_box(*rect)
-        available = doc.get_ocgs()
+        available = page.parent.get_ocgs()
         if not set(layer_xrefs) <= available.keys() or any(not available[x]["on"] for x in layer_xrefs):
             raise ValueError("Candidate OCG xrefs must exist and be visible")
         names = {available[x]["name"] for x in layer_xrefs}
@@ -50,14 +77,10 @@ def suggest(source, number, hidden, box, layer_xrefs, minimum_area, preview_path
                 skipped["outside_line"] += 1
 
         # No snapping here: an open gap remains an open gap.
-        for path in page.get_drawings():
+        geometry = geometry if geometry is not None else ContourGeometry(page)
+        for path in geometry.query(rect):
             if names and path.get("layer") not in names:
                 continue
-            if not rect.intersects(path["rect"] * page.rotation_matrix):
-                # Rect.intersects excludes horizontal and vertical zero-area bounds.
-                a, b, c, d = path["rect"] * page.rotation_matrix
-                if c < rect.x0 or a > rect.x1 or d < rect.y0 or b > rect.y1:
-                    continue
             items = path["items"]
             if any(item[0] not in {"l", "re", "qu"} for item in items):
                 skipped["curved_or_unsupported_path"] += 1
@@ -123,8 +146,8 @@ def suggest(source, number, hidden, box, layer_xrefs, minimum_area, preview_path
             preview_path.parent.mkdir(parents=True, exist_ok=True)
             with preview_path.open("xb") as stream:
                 picture.save(stream, format="PNG")
-        return {"version": 1, "status": "unconfirmed_candidates", "source_sha256": source.digest,
-                "page_1_based": number, "region_pt": list(rect), "hidden_xrefs": list(hidden),
+        return {"version": 1, "status": "unconfirmed_candidates", "source_sha256": digest,
+                "page_1_based": page.number + 1, "region_pt": list(rect), "hidden_xrefs": list(hidden),
                 "candidate_layer_xrefs": list(layer_xrefs), "candidates": candidates, "skipped": dict(skipped),
                 "warnings": ["Candidates can describe furniture, voids or partitions. Confirm the commercial boundary.",
                              "Curved paths and rings with holes are excluded. PDF paint clipping is not evaluated."]}

@@ -1,5 +1,6 @@
 """Desktop workspace. Heavy PDF and rendering imports live in editor_worker."""
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -8,7 +9,7 @@ import time
 from .performance import measure, record
 
 with measure("ui.import.qt"):
-    from PySide6 import QtCore as C, QtGui as G, QtSvg, QtWidgets as W
+    from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 
 from .editor_project import check_style, design_code, floor, new_project
 
@@ -45,12 +46,25 @@ class Worker(C.QObject):
         self.waiting = []
         self.pending = {}
         self.sequence = 0
+        self.active = None
+        self.lanes = {}
 
-    def submit(self, command, args, success, failure=None):
+    def cancel(self, lane):
+        obsolete = self.lanes.pop(lane, None)
+        if obsolete is not None:
+            self.pending.pop(obsolete, None)
+            self.waiting = [(key, data) for key, data in self.waiting if key != obsolete]
+
+    def submit(self, command, args, success, failure=None, *, lane=None):
+        if lane is not None:
+            self.cancel(lane)
         self.sequence += 1
+        if lane is not None:
+            self.lanes[lane] = self.sequence
         self.pending[self.sequence] = (success, failure or self.problem.emit)
-        self.waiting.append((json.dumps({"id": self.sequence, "command": command, "args": args},
-                                        ensure_ascii=True) + "\n").encode())
+        data = (json.dumps({"id": self.sequence, "command": command, "args": args},
+                           ensure_ascii=True) + "\n").encode()
+        self.waiting.append((self.sequence, data))
         state = self.process.state()
         if state == C.QProcess.ProcessState.NotRunning:
             boot = os.environ.get("PLANSTUDIO_BOOTSTRAP")
@@ -63,9 +77,9 @@ class Worker(C.QObject):
             self.flush()
 
     def flush(self):
-        for chunk in self.waiting:
-            self.process.write(chunk)
-        self.waiting.clear()
+        if self.active is None and self.waiting:
+            self.active, data = self.waiting.pop(0)
+            self.process.write(data)
 
     def receive(self):
         self.buffer += bytes(self.process.readAllStandardOutput())
@@ -77,12 +91,19 @@ class Worker(C.QObject):
                 continue
             if reply.get("event") == "progress":
                 self.progress.emit(reply["done"], reply["total"])
-            elif reply.get("id") in self.pending:
-                success, failure = self.pending.pop(reply["id"])
-                if "error" in reply:
-                    failure(reply["error"])
-                else:
-                    success(reply["result"])
+            elif reply.get("id") == self.active:
+                key, self.active = self.active, None
+                for lane, request in list(self.lanes.items()):
+                    if request == key:
+                        del self.lanes[lane]
+                callback = self.pending.pop(key, None)
+                if callback is not None:
+                    success, failure = callback
+                    if "error" in reply:
+                        failure(reply["error"])
+                    else:
+                        success(reply["result"])
+                self.flush()
 
     def stderr(self):
         self.process.readAllStandardError()
@@ -95,19 +116,24 @@ class Worker(C.QObject):
         pending, self.pending = self.pending, {}
         self.waiting.clear()
         self.buffer = b""
+        self.active = None
+        self.lanes.clear()
         for _, failure in pending.values():
             failure("Процесс обработки остановился. Откройте документ повторно.")
 
     def shutdown(self):
         self.pending.clear()
         if self.process.state() != C.QProcess.ProcessState.NotRunning:
-            self.process.kill()
-            self.process.waitForFinished(700)
+            self.process.closeWriteChannel()
+            if not self.process.waitForFinished(300):
+                self.process.kill()
+                self.process.waitForFinished(400)
 
 
 class Canvas(W.QGraphicsView):
     select_at = C.Signal(C.QPointF)
     polygon_done = C.Signal(list)
+    view_changed = C.Signal()
 
     def __init__(self):
         super().__init__()
@@ -122,7 +148,17 @@ class Canvas(W.QGraphicsView):
     def wheelEvent(self, event):
         self.setTransformationAnchor(W.QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         ratio = 1.18 if event.angleDelta().y() > 0 else 1 / 1.18
-        self.scale(ratio, ratio)
+        if 0.03 <= self.transform().m11() * ratio <= 40:
+            self.scale(ratio, ratio)
+            self.view_changed.emit()
+
+    def scrollContentsBy(self, dx, dy):
+        super().scrollContentsBy(dx, dy)
+        self.view_changed.emit()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.view_changed.emit()
 
     def begin_polygon(self):
         self.vertices = []
@@ -237,7 +273,7 @@ class ExportDialog(W.QDialog):
         target = current.data(C.Qt.ItemDataRole.UserRole)
         self.studio.worker.submit("preview", {**self.studio.render_args(), "variant": target["variant"],
                                              "preview_lot": target["lot"]},
-                                  self.show_preview, self.report.setPlainText)
+                                  self.show_preview, self.report.setPlainText, lane="export_preview")
 
     def show_preview(self, result):
         self.preview.setPixmap(G.QPixmap(result["png"]).scaled(
@@ -294,12 +330,16 @@ class Studio(W.QMainWindow):
         self.geometry = {}
         self.generation = 0
         self.dirty = False
-        self.svg_renderer = QtSvg.QSvgRenderer(self)
-        self.picking_key = None
+        self.base_item = None
+        self.detail_item = None
+        self.pending_visibility = None
+        self.open_started = None
         self.hit_stack = []
         self.hit_cursor = -1
         self.preview_timer = C.QTimer(self, interval=180, singleShot=True)
         self.preview_timer.timeout.connect(self.request_preview)
+        self.view_timer = C.QTimer(self, interval=190, singleShot=True)
+        self.view_timer.timeout.connect(self.request_detail)
         self.toolbar()
         self.workspace()
         self.statusBar().showMessage("Откройте PDF или сохранённый проект")
@@ -362,6 +402,7 @@ class Studio(W.QMainWindow):
         split.addWidget(left)
         self.canvas = Canvas()
         self.canvas.select_at.connect(self.pick)
+        self.canvas.view_changed.connect(self.schedule_detail)
         self.canvas.polygon_done.connect(self.add_lot)
         split.addWidget(self.canvas)
         right, properties = self.panel("inspector", "Свойства")
@@ -431,24 +472,34 @@ class Studio(W.QMainWindow):
     def open_pdf(self, path):
         self.source, self.project, self.project_path = path, None, None
         self.doc, self.geometry, self.dirty = None, {}, False
+        self.canvas.scene_ref.clear()
+        self.canvas.mark = self.base_item = self.detail_item = None
         self.open_page(1)
 
     def open_page(self, number, visibility=None):
         self.generation += 1
         current = self.generation
+        self.open_started = time.perf_counter()
+        self.preview_timer.stop()
+        self.view_timer.stop()
+        for lane in ("preview", "detail", "index", "pick"):
+            self.worker.cancel(lane)
+        self.pending_visibility = visibility
         hidden = visibility if visibility is not None else floor(self.project, number)["hidden"] if self.project else []
         self.statusBar().showMessage(f"Чтение листа {number}…")
         self.worker.submit("open", {"path": self.source, "page": number, "hidden": hidden},
             lambda result: self.document_ready(result, visibility) if current == self.generation else None,
-            self.open_failed)
+            self.open_failed, lane="open")
 
     def open_failed(self, error):
+        self.pending_visibility = None
         if self.doc:
             self.refresh_tree()
         self.problem(error)
 
     def document_ready(self, result, visibility=None):
         self.doc = result
+        self.pending_visibility = None
         self.selected, self.variant = None, 0
         self.hit_stack, self.hit_cursor = [], -1
         if self.project is None:
@@ -509,7 +560,7 @@ class Studio(W.QMainWindow):
         data = item.data(0, C.Qt.ItemDataRole.UserRole)
         if not data or data[0] != "layer":
             return
-        hidden = set(self.active()["hidden"])
+        hidden = set(self.pending_visibility if self.pending_visibility is not None else self.active()["hidden"])
         xref = data[1]
         if item.checkState(0) == C.Qt.CheckState.Checked:
             hidden.discard(xref)
@@ -526,48 +577,99 @@ class Studio(W.QMainWindow):
         if not self.doc:
             return
         current = self.generation
+        self.worker.cancel("detail")
         self.worker.submit("preview", self.render_args(),
-            lambda result: self.show_preview(result, fit) if current == self.generation else None)
+            lambda result: self.show_preview(result, fit) if current == self.generation else None,
+            lane="preview")
+
+    def add_pixmap(self, result, z):
+        pixmap = G.QPixmap(result["png"])
+        if pixmap.isNull():
+            return None
+        item = self.canvas.scene_ref.addPixmap(pixmap)
+        x0, y0, x1, y1 = result["rect"]
+        item.setPos(x0, y0)
+        item.setTransformationMode(C.Qt.TransformationMode.SmoothTransformation)
+        item.setTransform(G.QTransform.fromScale((x1-x0)/pixmap.width(), (y1-y0)/pixmap.height()))
+        item.setZValue(z)
+        return item
 
     def show_preview(self, result, fit):
         with measure("ui.present_preview"):
-            self.canvas.scene_ref.clear()
-            self.canvas.mark = None
-            pixmap = G.QPixmap(result["png"])
-            painter = self.canvas.scene_ref.addPixmap(pixmap)
+            self.clear_detail()
+            if self.base_item is not None:
+                self.canvas.scene_ref.removeItem(self.base_item)
+            self.base_item = self.add_pixmap(result, -2)
             x0, y0, x1, y1 = self.doc["rect"]
-            rect = C.QRectF(x0, y0, x1-x0, y1-y0)
-            painter.setScale(rect.width() / pixmap.width())
-            self.canvas.setSceneRect(rect)
-            if self.picking_key != self.doc["key"]:
-                with measure("ui.prepare_picking"):
-                    self.svg_renderer.load(self.doc["base"])
-                self.picking_key = self.doc["key"]
+            self.canvas.setSceneRect(C.QRectF(x0, y0, x1-x0, y1-y0))
             if fit:
                 self.fit()
-            if self.canvas.vertices:
-                self.canvas.mark_polygon(self.canvas.vertices)
             self.statusBar().showMessage(f"Лист {self.doc['page']} · {len(self.doc['objects'])} векторных объектов")
+            if self.open_started is not None:
+                record("ui.open_to_first_preview", (time.perf_counter() - self.open_started) * 1000)
+                self.open_started = None
+        if fit:
+            self.worker.submit("index", self.doc, lambda _: None, lane="index")
+        self.schedule_detail()
+
+    def clear_detail(self):
+        if self.detail_item is not None:
+            self.canvas.scene_ref.removeItem(self.detail_item)
+            self.detail_item = None
+
+    def schedule_detail(self):
+        if self.doc and self.base_item is not None:
+            self.worker.cancel("detail")
+            self.view_timer.start()
+
+    def request_detail(self):
+        if not self.doc or self.preview_timer.isActive() or self.open_started is not None:
+            return
+        scale = self.canvas.transform().m11() * self.canvas.devicePixelRatioF()
+        if scale <= 1.4:
+            self.clear_detail()
+            return
+        # Round into reusable viewport cells and select a discrete resolution.
+        view = self.canvas.mapToScene(self.canvas.viewport().rect()).boundingRect()
+        x0, y0, x1, y1 = self.doc["rect"]
+        cell = 64
+        bounds = [max(x0, math.floor(view.left()/cell)*cell),
+                  max(y0, math.floor(view.top()/cell)*cell),
+                  min(x1, math.ceil(view.right()/cell)*cell),
+                  min(y1, math.ceil(view.bottom()/cell)*cell)]
+        width, height = bounds[2]-bounds[0], bounds[3]-bounds[1]
+        if width <= 0 or height <= 0:
+            return
+        dpi = min(576, 72 * 2 ** math.ceil(math.log2(scale)), 72 * math.sqrt(5_000_000/(width*height)))
+        current = self.generation
+
+        def show(result):
+            if current == self.generation:
+                self.clear_detail()
+                self.detail_item = self.add_pixmap(result, -1)
+
+        self.worker.submit("preview", {**self.render_args(), "viewport": bounds, "dpi": dpi},
+                           show, lane="detail")
 
     def fit(self):
         if self.doc:
             self.canvas.fitInView(self.canvas.sceneRect(), C.Qt.AspectRatioMode.KeepAspectRatio)
 
     def pick(self, at):
-        matches = []
-        for obj in self.doc["objects"] if self.doc else []:
-            if self.svg_renderer.elementExists(obj):
-                rect = self.svg_renderer.transformForElement(obj).mapRect(self.svg_renderer.boundsOnElement(obj))
-                if rect.adjusted(-2, -2, 2, 2).contains(at):
-                    matches.append((rect.width() * rect.height(), obj, rect))
+        if not self.doc:
+            return
+        current = self.generation
+        self.worker.submit("pick", {**self.doc, "at": [at.x(), at.y()]},
+            lambda matches: self.show_picks(matches) if current == self.generation else None,
+            lane="pick")
+
+    def show_picks(self, matches):
         if matches:
-            matches.sort(key=lambda match: match[0])
-            stack = [item[1] for item in matches]
+            stack = [item[0] for item in matches]
             self.hit_cursor = (self.hit_cursor + 1) % len(stack) if stack == self.hit_stack else 0
             self.hit_stack = stack
-            _, self.selected, rect = matches[self.hit_cursor]
-            self.canvas.mark_polygon([(rect.left(), rect.top()), (rect.right(), rect.top()),
-                                      (rect.right(), rect.bottom()), (rect.left(), rect.bottom())])
+            self.selected, left, top, right, bottom = matches[self.hit_cursor]
+            self.canvas.mark_polygon([(left, top), (right, top), (right, bottom), (left, bottom)])
         else:
             self.selected = None
             self.hit_stack, self.hit_cursor = [], -1
@@ -664,7 +766,10 @@ class Studio(W.QMainWindow):
 
     def changed(self):
         self.dirty = True
-        self.preview_timer.start()
+        self.worker.cancel("preview")
+        self.worker.cancel("detail")
+        self.clear_detail()
+        self.preview_timer.start(100)
 
     def begin_lot(self):
         if self.doc:
@@ -743,6 +848,8 @@ class Studio(W.QMainWindow):
         def restored(data):
             self.source, self.project, self.project_path = data["source"], data["model"], path
             self.geometry, self.dirty = data["geometry"], False
+            self.canvas.scene_ref.clear()
+            self.canvas.mark = self.base_item = self.detail_item = None
             self.open_page(self.project["active_page"])
         self.worker.submit("load_project", {"path": path}, restored)
 

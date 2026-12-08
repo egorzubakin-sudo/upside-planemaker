@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "iteration": "0.5.1-performance",
+  "evidence_status": "measured",
+  "source": {
+    "name": "3.К.24 3 вариант новый.pdf",
+    "sha256": "2a54aa402ac1b39094f2731d2e4cfcb0a319bf77fa7ec33343254918b6a81315",
+    "pages": 1,
+    "vector_objects": 3913
+  },
+  "environment": {
+    "os": "Linux x86_64",
+    "cpu": "AMD EPYC 9V74",
+    "cgroup_cpu_quota": 4,
+    "cgroup_memory_gib": 32,
+    "render_mode": "Qt offscreen"
+  },
+  "measurements": {
+    "before_cold": {
+      "first_preview_ms": 1957.32,
+      "mean_hit_test_ms": 12.78,
+      "style_handler_ms": 0.25,
+      "new_category_ms": 701.69,
+      "cached_category_ms": 707.56,
+      "cached_page_reopen_ms": 64.31,
+      "paced_offscreen_test_fps": 59.99,
+      "max_offscreen_frame_ms": 4.9
+    },
+    "before_warm": {
+      "first_preview_ms": 1033.63,
+      "mean_hit_test_ms": 12.64,
+      "style_handler_ms": 0.19,
+      "new_category_ms": 700.3,
+      "cached_category_ms": 730.79,
+      "cached_page_reopen_ms": 59.61,
+      "paced_offscreen_test_fps": 59.99,
+      "max_offscreen_frame_ms": 4.07
+    },
+    "after_cold": {
+      "first_preview_ms": 471.84,
+      "mean_hit_test_ms": 8.54,
+      "style_handler_ms": 0.17,
+      "new_category_ms": 593.49,
+      "cached_category_ms": 115.92,
+      "cached_page_reopen_ms": 26.45,
+      "paced_offscreen_test_fps": 59.99,
+      "max_offscreen_frame_ms": 4.42
+    },
+    "after_warm": {
+      "first_preview_ms": 331.1,
+      "mean_hit_test_ms": 8.12,
+      "style_handler_ms": 0.46,
+      "new_category_ms": 115.58,
+      "cached_category_ms": 104.57,
+      "cached_page_reopen_ms": 26.03,
+      "paced_offscreen_test_fps": 59.99,
+      "max_offscreen_frame_ms": 5.42
+    }
+  },
+  "measured_viewport_render_ms": 128.6,
+  "targets_ms": {
+    "first_preview": 3000,
+    "cached_reopen": 500,
+    "action": 100,
+    "cached_category": 500
+  },
+  "constraints": [
+    "One real pilot only. No full-size multi-sheet input or physical Windows test in this run.",
+    "Frame rate measured with paced software viewport events; no display-compositor measurement.",
+    "An already executing native call runs to completion. Only the latest queued interactive request is retained.",
+    "Viewport output is cropped; styled Cairo traversal can still visit elements outside the crop.",
+    "Vector output remains internal review only. Baseline fidelity is checked at export."
+  ]
+}

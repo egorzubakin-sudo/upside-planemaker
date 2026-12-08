@@ -48,10 +48,19 @@ def click(view, coordinates):
 
 studio = window()
 studio.open_pdf(str(source))
-wait(lambda: studio.doc and studio.svg_renderer.isValid())
-assert studio.doc["geometry_qa"]["max_tile_channel_mean"] < 24
+wait(lambda: studio.doc and studio.base_item is not None)
+wait(lambda: not studio.worker.pending)
+if hasattr(studio, "request_detail"):
+    studio.canvas.scale(5, 5)
+    studio.canvas.centerOn(C.QPointF(110, 125))
+    studio.request_detail()
+    wait(lambda: studio.detail_item is not None)
+    assert studio.detail_item.sceneBoundingRect().width() < studio.canvas.sceneRect().width()
+    studio.fit()
+    wait(lambda: studio.detail_item is None)
 for coordinates in ((30, 23), (36, 25), (63, 24), (71, 25)):
     click(studio.canvas, coordinates)
+    wait(lambda: not studio.worker.pending)
     if studio.selected:
         break
 assert studio.selected
@@ -69,6 +78,7 @@ studio.controls["order"].setValue(2)
 studio.category_scope.setChecked(False)
 for coordinates in ((25, 82), (27, 105), (68, 51), (75, 58)):
     click(studio.canvas, coordinates)
+    wait(lambda: not studio.worker.pending)
     if studio.selected and studio.selected != styled_object:
         break
 assert studio.selected and studio.selected != styled_object
@@ -93,6 +103,7 @@ dialog.prefix.setText("lot")
 dialog.start.click()
 wait(lambda: hasattr(dialog, "export_report"))
 assert dialog.export_report["status"] == "complete", dialog.export_report
+assert dialog.export_report["base_geometry_qa"]["max_tile_channel_mean"] < 24
 svg = Path(dialog.export_report["directory"], "lot-01.svg").read_text(encoding="utf-8")
 assert "#29acaa" in svg and "#236576" in svg
 assert f'id="{hidden_object}"' not in svg
@@ -102,7 +113,7 @@ studio.close()
 
 studio = window()
 studio.open_project(path)
-wait(lambda: studio.doc and studio.svg_renderer.isValid())
+wait(lambda: studio.doc and studio.base_item is not None)
 assert studio.active()["lots"][0]["name"] == "Тестовый лот"
 assert studio.project["design_code"]["categories"]["Архитектура • проверка"]["fill"] == "#29acaa"
 assert len(studio.active()["assignments"]) == 1

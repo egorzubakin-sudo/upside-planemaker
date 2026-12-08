@@ -1,10 +1,8 @@
 """Private process for source decoding, rendering, project IO and export."""
-from contextlib import ExitStack
 import hashlib
 from io import BytesIO
 import json
 import math
-import os
 from pathlib import Path
 import re
 import sys
@@ -12,7 +10,8 @@ import time
 from xml.etree import ElementTree as ET
 
 from .editor_project import check_style, design_code, read_project, write_project
-from .performance import cache_dir, measure
+from .performance import cache_dir, measure, record
+from .preview_cache import Recent, atomic_write, cache_key
 
 with measure("worker.import.pymupdf"):
     import pymupdf as pdf
@@ -26,8 +25,14 @@ from .source import load, ocgs, page_at
 ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
 TAG = "{" + SVG + "}"
 PAINT = {TAG + name for name in ("path", "line", "rect", "polygon", "polyline", "ellipse", "circle")}
-DOCUMENTS = {}
-FILES = {}
+SOURCES = Recent(2)
+DOCUMENTS = Recent(3, lambda pair: pair[0].__exit__(None, None, None))
+STYLED = Recent(8)
+MODELS = Recent(4)
+PICKERS = Recent(2)
+QA = Recent(8)
+CONTOURS = Recent(2)
+QT_CORE = None
 
 
 def send(data):
@@ -64,47 +69,73 @@ def assign_ids(root):
     return result
 
 
+def read_source(path):
+    stat = Path(path).stat()
+    return SOURCES.get((path, stat.st_size, stat.st_mtime_ns), lambda: load(path))
+
+
+def native_document(source, hidden):
+    def open_document():
+        with measure("document.native_open"):
+            manager = view(source, hidden)
+            return manager, manager.__enter__()
+
+    return DOCUMENTS.get((source.digest, tuple(sorted(hidden))), open_document)[1]
+
+
 def import_pdf(path, page, hidden):
     with measure("document.open", page=page):
-        if path not in DOCUMENTS:
-            DOCUMENTS.clear()
-            DOCUMENTS[path] = load(path)
-        source = DOCUMENTS[path]
-        key = hashlib.sha256(json.dumps(
-            [4, pdf.VersionBind, source.digest, page, sorted(hidden)]).encode()).hexdigest()
-        source_folder = cache_dir() / "sources"
-        source_folder.mkdir(parents=True, exist_ok=True)
-        source_copy = source_folder / (source.digest + ".pdf")
-        if not source_copy.is_file():
-            source_copy.write_bytes(source.data)
+        source = read_source(path)
+        key = cache_key(4, pdf.VersionBind, source.digest, page, sorted(hidden))
+        # Keep the pilot's existing object IDs and format. The versioned cache
+        # key also includes the page and the requested layer visibility.
         folder = cache_dir() / "documents" / key
         meta_path, base_path = folder / "info.json", folder / "base.svg"
+        source_copy = cache_dir() / "sources" / (source.digest + ".pdf")
+        if not source_copy.is_file():
+            atomic_write(source_copy, source.data)
+
     if meta_path.is_file() and base_path.is_file():
         with measure("document.geometry_cache_hit", page=page):
             metadata = json.loads(meta_path.read_bytes())
-        if metadata["svg_sha256"] == hashlib.sha256(base_path.read_bytes()).hexdigest():
-            return {**metadata, "source_copy": str(source_copy)}
-    with ExitStack() as stack:
-        with measure("document.native_open", page=page):
-            doc = stack.enter_context(view(source, hidden))
-            sheet = page_at(doc, page)
-        with measure("document.geometry_extract", page=page):
-            raw = svg_content(sheet, sheet.rect, points(sheet.rect))
-            root = ET.fromstring(raw)
-            ids = assign_ids(root)
-            base = ET.tostring(root, encoding="utf-8")
-        with measure("document.first_render", page=page):
-            raster = cairosvg.svg2png(bytestring=base, dpi=144, background_color="white")
-            reference = native_reference(sheet)
-            qa = vector_check(reference, Image.open(BytesIO(raster)).convert("RGB"))
-        folder.mkdir(parents=True, exist_ok=True)
-        base_path.write_bytes(base)
-        metadata = {"key": key, "base": str(base_path), "sha256": source.digest,
-                    "svg_sha256": hashlib.sha256(base).hexdigest(),
-                    "page": page, "pages": len(doc), "rect": list(sheet.rect), "objects": ids,
-                    "layers": ocgs(doc), "geometry_qa": qa}
-        meta_path.write_text(json.dumps(metadata), encoding="utf-8")
-        return {**metadata, "source_copy": str(source_copy)}
+        return {**metadata, "source_copy": str(source_copy), "hidden": hidden}
+
+    doc = native_document(source, hidden)
+    sheet = page_at(doc, page)
+    with measure("document.geometry_extract", page=page):
+        raw = svg_content(sheet, sheet.rect, points(sheet.rect))
+        root = ET.fromstring(raw)
+        ids = assign_ids(root)
+        base = ET.tostring(root, encoding="utf-8")
+    metadata = {"key": key, "base": str(base_path), "sha256": source.digest,
+                "svg_sha256": hashlib.sha256(base).hexdigest(),
+                "page": page, "pages": len(doc), "rect": list(sheet.rect), "objects": ids,
+                "layers": ocgs(doc)}
+    atomic_write(base_path, base)
+    atomic_write(meta_path, json.dumps(metadata).encode())
+    return {**metadata, "source_copy": str(source_copy), "hidden": hidden}
+
+
+def base_model(request):
+    def read():
+        base = Path(request["base"]).read_bytes()
+        if hashlib.sha256(base).hexdigest() != request["svg_sha256"]:
+            raise ValueError("Кеш геометрии изменился. Откройте этаж повторно.")
+        return base
+
+    return MODELS.get((request["base"], request["svg_sha256"]), read)
+
+
+def baseline_qa(request):
+    def compare():
+        with measure("export.baseline_qa", page=request["page"]):
+            source = read_source(request["source_copy"])
+            page = page_at(native_document(source, request["hidden"]), request["page"])
+            raster = cairosvg.svg2png(bytestring=base_model(request), dpi=144, background_color="white")
+            return vector_check(native_reference(page), Image.open(BytesIO(raster)).convert("RGB"))
+
+    return QA.get(request["key"], compare)
+
 
 
 def geometry_signature(root):
@@ -125,10 +156,10 @@ def geometry_signature(root):
     return result
 
 
-def style_svg(base, design, assignments, overrides, variant):
+def style_svg(base, design, assignments, overrides, variant, *, verify=True):
     categories = design_code(design)["categories"]
     root = ET.fromstring(base)
-    original = geometry_signature(root)
+    original = geometry_signature(root) if verify else None
     styles = {}
     for parent in root.iter():
         if parent.tag not in {TAG + "svg", TAG + "g"}:
@@ -172,18 +203,34 @@ def style_svg(base, design, assignments, overrides, variant):
 
         pull(root, [])
         root[:] = [*root_defs, *(node for _, node in sorted(ordered, key=lambda pair: pair[0]))]
-    expected = {key: geometry for key, geometry in original.items()
-                if styles.get(key, {}).get("visible") is not False}
-    if geometry_signature(root) != expected:
-        raise ValueError("Изменение нарушило исходные пути или геометрические трансформации.")
+    if original is not None:
+        expected = {key: geometry for key, geometry in original.items()
+                    if styles.get(key, {}).get("visible") is not False}
+        if geometry_signature(root) != expected:
+            raise ValueError("Изменение нарушило исходные пути или геометрические трансформации.")
     return root
 
 
-def plan_svg(request, lot=None):
-    base = Path(request["base"]).read_bytes()
-    if hashlib.sha256(base).hexdigest() != request["svg_sha256"]:
-        raise ValueError("Кеш геометрии изменился. Откройте этаж повторно.")
-    root = style_svg(base, request["design"], request["assignments"], request["overrides"], request["variant"])
+def styled_page(request, *, verify=False):
+    key = cache_key(request["svg_sha256"], request["design"], request["assignments"],
+                    request["overrides"], request["variant"], verify)
+
+    def build():
+        return ET.tostring(style_svg(base_model(request), request["design"], request["assignments"],
+                                    request["overrides"], request["variant"], verify=verify),
+                           encoding="utf-8")
+
+    return STYLED.get(key, build)
+
+
+def plan_svg(request, lot=None, *, verify=False, viewport=None):
+    if lot is None and viewport is None:
+        return styled_page(request, verify=verify)
+    root = ET.fromstring(styled_page(request, verify=verify))
+    if viewport is not None:
+        x, y, right, bottom = viewport
+        root.attrib.update(width=f"{right-x}pt", height=f"{bottom-y}pt",
+                           viewBox=f"{x} {y} {right-x} {bottom-y}")
     if lot is not None:
         shape = Polygon(lot["vertices"])
         if not shape.is_valid or shape.area <= 0:
@@ -206,17 +253,79 @@ def plan_svg(request, lot=None):
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
+def preview_identity(request):
+    return cache_key(1, cairo_version(), request["svg_sha256"], request["design"], request["assignments"],
+                     request["overrides"], request["variant"], request.get("preview_lot"),
+                     request.get("viewport"), request.get("dpi", 84))
+
+
+def cairo_version():
+    import cairocffi
+    return cairocffi.cairo_version_string()
+
+
 def render_preview(request):
-    with measure("document.repeat_render", page=request["page"]):
-        styled = plan_svg(request, request.get("preview_lot"))
-        key = hashlib.sha256(styled).hexdigest()
-        filename = cache_dir() / f"preview-{os.getpid()}.png"
-        svg_path = cache_dir() / f"preview-{os.getpid()}.svg"
-        if FILES.get("preview_key") != key or not filename.is_file():
-            filename.write_bytes(cairosvg.svg2png(bytestring=styled, dpi=120, background_color="white"))
-            svg_path.write_bytes(styled)
-            FILES["preview_key"] = key
-    return {"png": str(filename), "svg": str(svg_path)}
+    lot = request.get("preview_lot")
+    viewport = request.get("viewport")
+    dpi = request.get("dpi", 84)
+    bounds = viewport or request["rect"]
+    if lot is not None:
+        bounds = list(Polygon(lot["vertices"]).bounds)
+    key = preview_identity(request)
+    folder = cache_dir() / "previews"
+    filename = folder / f"{key}.png"
+    if filename.is_file():
+        with measure("document.preview_cache_hit", page=request["page"]):
+            return {"png": str(filename), "rect": bounds}
+    with measure("document." + ("viewport_render" if viewport else "preview_render"), page=request["page"]):
+        pristine = not any(request[k] for k in ("assignments", "overrides", "variant"))
+        if pristine and lot is None:
+            source = read_source(request["source_copy"])
+            doc = native_document(source, request["hidden"])
+            sheet = page_at(doc, request["page"])
+            matrix = pdf.Matrix(dpi / 72, dpi / 72)
+            raster = sheet.get_pixmap(matrix=matrix, clip=pdf.Rect(bounds), annots=False)
+            data = raster.tobytes("png")
+        else:
+            svg = plan_svg(request, lot, viewport=viewport)
+            data = cairosvg.svg2png(bytestring=svg, dpi=dpi, background_color="white")
+        atomic_write(filename, data)
+        # Keep a rolling window of cache files. The newest files are always retained.
+        previews = sorted(folder.glob("*.png"), key=lambda path: path.stat().st_mtime, reverse=True)
+        for old in previews[256:]:
+            old.unlink(missing_ok=True)
+    return {"png": str(filename), "rect": bounds}
+
+
+def picking_index(request):
+    def build():
+        global QT_CORE
+        from PySide6 import QtCore, QtSvg
+        from shapely import STRtree, box
+
+        with measure("document.spatial_index", page=request["page"]):
+            QT_CORE = QtCore.QCoreApplication.instance() or QtCore.QCoreApplication([])
+            renderer = QtSvg.QSvgRenderer(str(request["base"]))
+            entries = []
+            for key in request["objects"]:
+                if renderer.elementExists(key):
+                    rect = renderer.transformForElement(key).mapRect(renderer.boundsOnElement(key))
+                    entries.append((key, rect.left(), rect.top(), rect.right(), rect.bottom()))
+            index = STRtree([box(left-2, top-2, right+2, bottom+2)
+                             for _, left, top, right, bottom in entries])
+            return index, entries
+
+    return PICKERS.get(request["key"], build)
+
+
+def pick_at(request):
+    from shapely import Point
+
+    with measure("document.pick"):
+        index, entries = picking_index(request)
+        matches = [entries[i] for i in index.query(Point(*request["at"]))]
+        return sorted(matches, key=lambda match: (match[3]-match[1]) * (match[4]-match[2]))
+
 
 
 def export_selection(request):
@@ -235,16 +344,28 @@ def export_selection(request):
         raise ValueError("Выберите лот или этаж и хотя бы один формат.")
     run = folder / f"{options['prefix']}-{time.time_ns()}"
     run.mkdir()
+    qa, qa_error = None, None
     with measure("export.total", jobs=count):
+        if set(options["formats"]) & {"svg", "pdf"}:
+            try:
+                qa = baseline_qa(request)
+            except Exception as error:
+                qa_error = str(error)
         for number, target in enumerate(options["targets"], 1):
             lot = target["lot"]
+            svg, svg_error = None, None
+            try:
+                if lot and lot.get("confirmed") is not True:
+                    raise ValueError("Подтвердите границу лота.")
+                svg = plan_svg({**request, "variant": target["variant"]}, lot, verify=True)
+            except Exception as error:
+                svg_error = str(error)
             for fmt in options["formats"]:
                 record = {"target": target["name"], "format": fmt}
                 try:
                     with measure("export." + fmt, page=request["page"]):
-                        if lot and lot.get("confirmed") is not True:
-                            raise ValueError("Подтвердите границу лота.")
-                        svg = plan_svg({**request, "variant": target["variant"]}, lot)
+                        if svg_error or (qa_error and fmt in {"svg", "pdf"}):
+                            raise ValueError(svg_error or qa_error)
                         name = f"{options['prefix']}-{number:02d}.{fmt}"
                         if fmt == "svg":
                             data = svg
@@ -265,7 +386,7 @@ def export_selection(request):
                                 record["vector_qa"] = vector_check(expected, image(sheet, sheet.rect, 144))
                         else:
                             raise ValueError("Формат недоступен.")
-                        (run / name).write_bytes(data)
+                        atomic_write(run / name, data)
                         record.update(status="ok", file=name)
                 except Exception as error:
                     record.update(status="error", error=str(error))
@@ -275,7 +396,7 @@ def export_selection(request):
     successful = sum(item["status"] == "ok" for item in items)
     status = "complete" if successful == len(items) else "partial" if successful else "failed"
     report = {"status": status,
-              "publication": "internal_review_only", "base_geometry_qa": request["geometry_qa"],
+              "publication": "internal_review_only", "base_geometry_qa": qa, "base_geometry_error": qa_error,
               "items": items, "directory": str(run)}
     (run / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report
@@ -286,8 +407,21 @@ def dispatch(command, args):
         return import_pdf(**args)
     if command == "preview":
         return render_preview(args)
+    if command == "index":
+        picking_index(args)
+        return {}
+    if command == "pick":
+        return pick_at(args)
     if command == "export":
         return export_selection(args)
+    if command == "suggest":
+        from .contours import ContourGeometry, suggest_page
+
+        source = read_source(args["source_copy"])
+        page = page_at(native_document(source, args["hidden"]), args["page"])
+        geometry = CONTOURS.get(args["key"], lambda: ContourGeometry(page, indexed=True))
+        return suggest_page(source.digest, page, args["hidden"], args.get("box"),
+                            args.get("layer_xrefs", []), args.get("minimum_area", 100), geometry=geometry)
     if command == "validate_lot":
         shape = Polygon(args["vertices"])
         if not shape.is_valid or shape.area <= 0 or not Polygon(points(pdf.Rect(args["rect"]))).covers(shape):
@@ -313,13 +447,16 @@ def dispatch(command, args):
 
 
 def main():
-    for line in sys.stdin:
-        request = json.loads(line)
-        try:
-            result = dispatch(request["command"], request["args"])
-            send({"id": request["id"], "result": result})
-        except Exception as error:
-            send({"id": request["id"], "error": str(error)})
+    try:
+        for line in sys.stdin:
+            request = json.loads(line)
+            try:
+                result = dispatch(request["command"], request["args"])
+                send({"id": request["id"], "result": result})
+            except Exception as error:
+                send({"id": request["id"], "error": str(error)})
+    finally:
+        DOCUMENTS.close()
 
 
 if __name__ == "__main__":
