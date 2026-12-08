@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "upside-plan-studio"
+version = "0.4.0"
+requires-python = ">=3.11"
+dependencies = ["PyMuPDF==1.26.6", "openpyxl==3.1.5", "CairoSVG==2.8.2", "Pillow==13.0.0", "Shapely==2.1.2", "ezdxf==1.4.3"]
+
+[project.scripts]
+planstudio = "planstudio.cli:main"
+planstudio-gui = "planstudio.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

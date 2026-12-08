@@ -1,0 +1,186 @@
+{
+  "version": 1,
+  "label": "DEMO • PDF • категории из справочника",
+  "rules": [
+    {
+      "name": "СП_АР_Монолит",
+      "category": "structure"
+    },
+    {
+      "name": "АР_Монолит",
+      "category": "structure"
+    },
+    {
+      "name": "СП_АР_Наружные стены",
+      "category": "structure"
+    },
+    {
+      "name": "СП_АР_Перегородки_Пеноблок 100",
+      "category": "partitions"
+    },
+    {
+      "name": "СП_АР_Перегородки_Пеноблок 200",
+      "category": "partitions"
+    },
+    {
+      "name": "СП_АР_Перегородки_Кирпич",
+      "category": "partitions"
+    },
+    {
+      "name": "СП_АР_Перегородки_ГКЛ",
+      "category": "partitions"
+    },
+    {
+      "name": "АР_Перегородки_ГКЛ_Зашивка",
+      "category": "partitions"
+    },
+    {
+      "name": "СП_АР_Перегородки_офис(условные)",
+      "category": "proposed_partitions"
+    },
+    {
+      "name": "СП_АР_Заполнение_проемов_двери",
+      "category": "doors"
+    },
+    {
+      "name": "АР_Заполнение проемов_двери",
+      "category": "doors"
+    },
+    {
+      "name": "СП_АР_Заполнение_проемов_витражи",
+      "category": "glazing"
+    },
+    {
+      "name": "АР_Заполонение проемов_окна-витражи",
+      "category": "glazing"
+    },
+    {
+      "name": "АР_Отделка_окна-витражи",
+      "category": "glazing"
+    },
+    {
+      "name": "СП_АР_Лестницы",
+      "category": "stairs"
+    },
+    {
+      "name": "АР_Лестницы",
+      "category": "stairs"
+    },
+    {
+      "name": "СП_АР_Шахты_ВК",
+      "category": "shaft_review"
+    },
+    {
+      "name": "СП_АР_Шахты_ОВ",
+      "category": "shaft_review"
+    },
+    {
+      "name": "СП_АР_Шахты_ССиЭОМ",
+      "category": "shaft_review"
+    },
+    {
+      "name": "АР_Шахты_ВК",
+      "category": "shaft_review"
+    },
+    {
+      "name": "СП_АР_Площади_контур",
+      "category": "candidate_boundaries"
+    },
+    {
+      "name": "СП_АР_Размеры_отделочные",
+      "category": "dimension_source"
+    },
+    {
+      "name": "АР_Размеры_отделочные",
+      "category": "dimension_source"
+    },
+    {
+      "name": "СП_АР_Размеры_Отметки",
+      "category": "dimension_source"
+    },
+    {
+      "name": "АР_Размеры_Отметки",
+      "category": "dimension_source"
+    },
+    {
+      "name": "СП_Оси",
+      "category": "hide_candidate"
+    },
+    {
+      "name": "АР_Оси",
+      "category": "hide_candidate"
+    },
+    {
+      "name": "АР_ОСИ",
+      "category": "hide_candidate"
+    },
+    {
+      "name": "СП_Размеры_Оси",
+      "category": "hide_candidate"
+    },
+    {
+      "name": "СП_Пожарка",
+      "category": "hide_candidate"
+    },
+    {
+      "name": "СП_АР_пожарный отсек",
+      "category": "hide_candidate"
+    },
+    {
+      "name": "АР_Лист_Подписи исполнителей",
+      "category": "hide_candidate"
+    },
+    {
+      "name": "АР_Лист_рамка",
+      "category": "hide_candidate"
+    },
+    {
+      "name": "АР_Лист_текст",
+      "category": "hide_candidate"
+    },
+    {
+      "name": "СП_АР_Экспликация",
+      "category": "metadata_review"
+    },
+    {
+      "name": "АР_Экспликация",
+      "category": "metadata_review"
+    },
+    {
+      "name": "СП_АР_Текст",
+      "category": "metadata_review"
+    },
+    {
+      "name": "АР_Текст",
+      "category": "metadata_review"
+    },
+    {
+      "name": "Мебель",
+      "category": "furniture_candidate"
+    },
+    {
+      "name": "0",
+      "category": "mixed_unknown"
+    },
+    {
+      "name": "СП_АР_Прочее",
+      "category": "mixed_unknown"
+    },
+    {
+      "name": "АР_Прочее",
+      "category": "mixed_unknown"
+    },
+    {
+      "name": "СП_АР_Штриховка",
+      "category": "mixed_unknown"
+    },
+    {
+      "name": "СП_АР_Сантехника",
+      "category": "mixed_unknown"
+    },
+    {
+      "name": "СП_АР_Утеплитель",
+      "category": "mixed_unknown"
+    }
+  ]
+}
