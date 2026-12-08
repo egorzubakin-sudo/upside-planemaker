@@ -220,7 +220,11 @@ def vector_check(reference, rendered, *, max_mean=6.0, max_tile_mean=24.0):
     # This gate measures appearance, not an engineering tolerance in building mm.
     if any(abs(a - b) > 2 for a, b in zip(rendered.size, reference.size)):
         raise ValueError("Vector export rejected: unexpected raster dimensions")
-    diff = ImageChops.difference(reference, rendered.resize(reference.size))
+    # Both renderers use the same physical scale. Match their pixel origins
+    # without stretching thin strokes when a fractional extent rounds up/down.
+    aligned = Image.new("RGB", reference.size, "white")
+    aligned.paste(rendered, (0, 0))
+    diff = ImageChops.difference(reference, aligned)
     mean = max(ImageStat.Stat(diff).mean)
     width, height = diff.size
     tile_mean = max(

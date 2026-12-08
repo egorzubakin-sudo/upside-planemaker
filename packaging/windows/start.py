@@ -1,58 +1,67 @@
-"""Entrypoint used by the bundled Windows Python."""
+"""Portable entry points. Cairo is loaded in the renderer and CLI only."""
 import ctypes
 import os
 from pathlib import Path
 import sys
-import tempfile
+import time
+
+START = time.perf_counter()
 
 
-def dispatch():
-    if len(sys.argv) > 1 and sys.argv[1] == "--cli":
-        from planstudio.cli import main
+def with_native(operation):
+    from planstudio.performance import cache_dir, measure
 
-        return main(sys.argv[2:])
-    if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
-        import tkinter as tk
+    libraries = Path(__file__).resolve().parent / "native"
+    cache = cache_dir()
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "fontconfig").mkdir(exist_ok=True)
+    with os.add_dll_directory(libraries):
+        os.environ["PATH"] = str(libraries) + os.pathsep + os.environ.get("PATH", "")
+        os.environ["FONTCONFIG_FILE"] = str(libraries / "fonts.conf")
+        os.environ["XDG_CACHE_HOME"] = str(cache)
+        with measure("worker.cairo_dll"):
+            cairo = ctypes.WinDLL(str(libraries / "cairo.dll"))
+        result = operation()
+        del cairo
+        return result
 
-        import cairosvg
-        import ezdxf
-        import openpyxl
-        import pymupdf
-        import shapely
 
-        from planstudio.gui import Studio
+def launch_cli():
+    from planstudio.cli import main
 
-        svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="25"><text x="1" y="18">Plan Studio</text></svg>'
-        with pymupdf.open(stream=cairosvg.svg2pdf(bytestring=svg), filetype="pdf") as doc:
-            if "Plan Studio" not in doc[0].get_text():
-                raise RuntimeError("Cairo PDF did not contain the expected text")
-        window = tk.Tk()
-        try:
-            Studio(window)
-            window.update()
-        finally:
-            window.destroy()
-        print("Portable smoke test passed")
-        return 0
+    return main(sys.argv[2:])
 
-    from planstudio.gui import main
+
+def run_worker():
+    from planstudio.editor_worker import main
 
     main()
-    return 0
 
 
 def main():
-    portable = Path(__file__).resolve().parent
-    libraries = portable / "native"
-    with tempfile.TemporaryDirectory(prefix="planstudio-") as cache, os.add_dll_directory(libraries):
-        os.environ["PATH"] = str(libraries) + os.pathsep + os.environ.get("PATH", "")
-        os.environ["FONTCONFIG_FILE"] = str(libraries / "fonts.conf")
-        os.environ["XDG_CACHE_HOME"] = cache
-        cairo = ctypes.WinDLL(str(libraries / "cairo.dll"))
-        result = dispatch()
-        # Retain the explicitly loaded Cairo DLL throughout dispatch.
-        del cairo
-        return result
+    from planstudio.performance import record
+
+    os.environ["PLANSTUDIO_BOOTSTRAP"] = str(Path(__file__).resolve())
+    record("bootstrap.python_entry", (time.perf_counter() - START) * 1000)
+    option = sys.argv[1] if len(sys.argv) > 1 else None
+    if option == "--cli":
+        return with_native(launch_cli)
+    if option == "--worker":
+        return with_native(run_worker)
+
+    from planstudio.gui import Studio, W, main as launch_gui
+
+    if option == "--self-test":
+        app = W.QApplication([])
+        studio = Studio(START)
+        studio.show()
+        app.processEvents()
+        if not studio.isVisible():
+            raise RuntimeError("The Qt window did not appear")
+        studio.close()
+        print("Portable Qt smoke test passed")
+        return 0
+    return launch_gui()
 
 
 if __name__ == "__main__":

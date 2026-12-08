@@ -24,6 +24,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR args, int show
         swprintf(command, size, L"\"%ls\" -I -B -X utf8 \"%ls\\start.py\"", python, folder) < 0)
         return launch_error(L"The portable application path is too long.");
 
+    FILETIME started;
+    ULARGE_INTEGER since_windows_epoch;
+    wchar_t milliseconds[24];
+    GetSystemTimeAsFileTime(&started);
+    since_windows_epoch.LowPart = started.dwLowDateTime;
+    since_windows_epoch.HighPart = started.dwHighDateTime;
+    swprintf(milliseconds, sizeof(milliseconds) / sizeof(*milliseconds), L"%llu",
+             (since_windows_epoch.QuadPart - 116444736000000000ULL) / 10000ULL);
+    SetEnvironmentVariableW(L"PLANSTUDIO_LAUNCH_UNIX_MS", milliseconds);
+
     STARTUPINFOW startup = {0};
     PROCESS_INFORMATION process = {0};
     startup.cb = sizeof(startup);

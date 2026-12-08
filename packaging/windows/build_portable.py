@@ -113,6 +113,27 @@ def extract_native(cache, native, licenses):
                         destination.write_bytes(data)
 
 
+def trim_qt(site_packages):
+    qt = site_packages / "PySide6"
+    modules = {"Core", "Gui", "Widgets", "Svg", "Network", "OpenGL"}
+    for path in qt.iterdir():
+        name = path.name
+        if name.startswith("Qt6") and path.suffix == ".dll" and path.stem[3:] not in modules:
+            path.unlink()
+        elif name.startswith("Qt") and path.suffix in {".pyd", ".pyi"} and path.stem[2:] not in modules:
+            path.unlink()
+        elif path.suffix == ".exe" or name == "opengl32sw.dll":
+            path.unlink()
+        elif path.is_dir() and name in {"qml", "metatypes", "include", "typesystems", "resources", "translations"}:
+            shutil.rmtree(path)
+    for group in (qt / "plugins").iterdir():
+        if group.is_dir() and group.name not in {"platforms", "styles", "imageformats"}:
+            shutil.rmtree(group)
+    for platform in (qt / "plugins/platforms").glob("*.dll"):
+        if platform.name not in {"qwindows.dll", "qoffscreen.dll", "qminimal.dll"}:
+            platform.unlink()
+
+
 def build(directory, cache, zig):
     project = tomllib.loads((PROJECT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     name = f"PlanStudio-{project['version']}-x64"
@@ -137,6 +158,7 @@ def build(directory, cache, zig):
              "--target", str(site_packages), "-r", str(HERE / "wheels.lock")],
             check=True,
         )
+        trim_qt(site_packages)
         for development in ("bin", "pymupdf/mupdf-devel", "numpy/_core/include",
                             "numpy/f2py/tests", "numpy/ma/tests", "numpy/typing/tests",
                             "numpy/_core/tests", "numpy/lib/tests", "numpy/tests",
