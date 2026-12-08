@@ -9,10 +9,7 @@ import math
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-import cairosvg
-from PIL import Image, ImageChops, ImageDraw, ImageStat
 import pymupdf as pdf
-from shapely.geometry import Polygon
 
 from .source import ocgs, page_at
 
@@ -69,6 +66,8 @@ def region(page, box):
 
 
 def image(page, rect, dpi=96, alpha=False):
+    from PIL import Image
+
     if not math.isfinite(dpi) or dpi <= 0 or dpi > 1200:
         raise ValueError("DPI must be in (0, 1200]")
     scale = dpi / 72
@@ -92,6 +91,8 @@ def checkpoints(page, excluded_names):
 
 
 def preview(source, number, hidden, box, output, dpi):
+    from PIL import ImageChops
+
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     with view(source) as original, view(source, hidden) as changed:
@@ -123,6 +124,8 @@ class Lot:
     wall: str
 
     def validate(self, rect):
+        from shapely.geometry import Polygon
+
         if not self.identifier.strip() or self.wall not in {"inner", "axis", "outer"}:
             raise ValueError("Lot requires an identifier and a wall inclusion rule")
         if not math.isfinite(self.mm_per_pt) or self.mm_per_pt <= 0:
@@ -201,6 +204,8 @@ def svg_content(page, rect, polygon):
 
 
 def masked_image(page, rect, polygon, dpi, alpha):
+    from PIL import Image, ImageDraw
+
     rendered = image(page, rect, dpi, alpha=True)
     scale = dpi / 72
     left, top = math.floor(rect.x0 * scale), math.floor(rect.y0 * scale)
@@ -216,6 +221,8 @@ def masked_image(page, rect, polygon, dpi, alpha):
 
 
 def vector_check(reference, rendered, *, max_mean=6.0, max_tile_mean=24.0):
+    from PIL import Image, ImageChops, ImageStat
+
     # Renderer antialiasing and fractional crop origin can differ by one pixel.
     # This gate measures appearance, not an engineering tolerance in building mm.
     if any(abs(a - b) > 2 for a, b in zip(rendered.size, reference.size)):
@@ -260,6 +267,9 @@ def export(source, number, hidden, box, lot, output, formats, dpi, alpha, snap_p
             png.save(data, format="PNG", dpi=(dpi, dpi))
             payloads["png"] = data.getvalue()
         if {"svg", "pdf"} & set(formats):
+            import cairosvg
+            from PIL import Image
+
             svg = svg_content(page, rect, polygon)
             reference = masked_image(page, rect, polygon, 144, False)
             if "svg" in formats:

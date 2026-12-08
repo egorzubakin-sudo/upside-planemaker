@@ -1,5 +1,7 @@
 """Private process for source decoding, rendering, project IO and export."""
+from functools import cache
 import hashlib
+from importlib.metadata import version
 from io import BytesIO
 import json
 import math
@@ -16,11 +18,9 @@ from .preview_cache import Recent, atomic_write, cache_key
 
 with measure("worker.import.pymupdf"):
     import pymupdf as pdf
-with measure("worker.import.render_stack"):
-    import cairosvg
-    from PIL import Image
-    from shapely import Polygon
+with measure("worker.import.pdf_adapter"):
     from .render import SVG, image, svg_content, vector_check, view
+
 from .source import load, ocgs, page_at
 
 ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
@@ -34,6 +34,7 @@ PICKERS = Recent(2)
 QA = Recent(8)
 CONTOURS = Recent(2)
 QT_CORE = None
+CAIRO = None
 
 
 def send(data):
@@ -44,8 +45,14 @@ def points(rect):
     return [tuple(p) for p in (rect.tl, rect.tr, rect.br, rect.bl)]
 
 
-def native_reference(page):
-    return image(page, page.rect, 144)
+def cairo_renderer():
+    global CAIRO
+    if CAIRO is None:
+        with measure("worker.import.cairo"):
+            import cairosvg
+
+            CAIRO = cairosvg
+    return CAIRO
 
 
 def assign_ids(root):
@@ -129,11 +136,13 @@ def base_model(request):
 
 def baseline_qa(request):
     def compare():
+        from PIL import Image
+
         with measure("export.baseline_qa", page=request["page"]):
             source = read_source(request["source_copy"])
             page = page_at(native_document(source, request["hidden"]), request["page"])
-            raster = cairosvg.svg2png(bytestring=base_model(request), dpi=144, background_color="white")
-            return vector_check(native_reference(page), Image.open(BytesIO(raster)).convert("RGB"))
+            raster = cairo_renderer().svg2png(bytestring=base_model(request), dpi=144, background_color="white")
+            return vector_check(image(page, page.rect, 144), Image.open(BytesIO(raster)).convert("RGB"))
 
     return QA.get(request["key"], compare)
 
@@ -233,6 +242,8 @@ def plan_svg(request, lot=None, *, verify=False, viewport=None):
         root.attrib.update(width=f"{right-x}pt", height=f"{bottom-y}pt",
                            viewBox=f"{x} {y} {right-x} {bottom-y}")
     if lot is not None:
+        from shapely import Polygon
+
         shape = Polygon(lot["vertices"])
         if not shape.is_valid or shape.area <= 0:
             raise ValueError("Контур лота должен быть замкнутым простым многоугольником.")
@@ -254,17 +265,19 @@ def plan_svg(request, lot=None, *, verify=False, viewport=None):
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def preview_identity(request):
-    return cache_key(2, cairo_version(), request["svg_sha256"], request["design"], request["assignments"],
+@cache
+def svg_renderer_version():
+    # Resolve the wheel metadata without loading the renderer on a cache hit.
+    return version("CairoSVG")
+
+
+def preview_identity(request, native):
+    renderer = "mupdf-" + pdf.VersionBind if native else "cairosvg-" + svg_renderer_version()
+    return cache_key(3, renderer, request["svg_sha256"], request["design"], request["assignments"],
                      request["overrides"], request["variant"], request.get("preview_lot"),
                      request.get("viewport"), request.get("dpi", 84),
                      request.get("layout_variant"), request.get("layout_lot"), request.get("scale"),
                      request.get("library"))
-
-
-def cairo_version():
-    import cairocffi
-    return cairocffi.cairo_version_string()
 
 
 def render_preview(request):
@@ -272,9 +285,14 @@ def render_preview(request):
     viewport = request.get("viewport")
     dpi = request.get("dpi", 84)
     bounds = viewport or request["rect"]
+    layout = request.get("layout_variant") or {}
+    additions = layout.get("annotations") or layout.get("placements")
+    native = lot is None and not additions and not any(request[k] for k in ("assignments", "overrides", "variant"))
     if lot is not None:
+        from shapely import Polygon
+
         bounds = list(Polygon(lot["vertices"]).bounds)
-    key = preview_identity(request)
+    key = preview_identity(request, native)
     folder = cache_dir() / "previews"
     filename = folder / f"{key}.png"
     sidecar = folder / f"{key}.json"
@@ -284,10 +302,7 @@ def render_preview(request):
                     "variant_review": json.loads(sidecar.read_bytes()) if sidecar.is_file() else {}}
     details = {}
     with measure("document." + ("viewport_render" if viewport else "preview_render"), page=request["page"]):
-        layout = request.get("layout_variant") or {}
-        additions = layout.get("annotations") or layout.get("placements")
-        pristine = not additions and not any(request[k] for k in ("assignments", "overrides", "variant"))
-        if pristine and lot is None:
+        if native:
             source = read_source(request["source_copy"])
             doc = native_document(source, request["hidden"])
             sheet = page_at(doc, request["page"])
@@ -301,7 +316,7 @@ def render_preview(request):
 
                 svg, details = variant_svg(svg, request.get("layout_lot") or lot, layout,
                                            request.get("scale"), request.get("library", {}))
-            data = cairosvg.svg2png(bytestring=svg, dpi=dpi, background_color="white")
+            data = cairo_renderer().svg2png(bytestring=svg, dpi=dpi, background_color="white")
         if details:
             atomic_write(sidecar, json.dumps(details).encode())
         atomic_write(filename, data)
@@ -311,6 +326,7 @@ def render_preview(request):
             old.unlink(missing_ok=True)
             old.with_suffix(".json").unlink(missing_ok=True)
     return {"png": str(filename), "rect": bounds, "variant_review": details}
+
 
 
 def picking_index(request):
@@ -408,11 +424,13 @@ def export_selection(request):
                             viewport = ET.fromstring(svg).get("viewBox").split()
                             if math.prod(float(v)*dpi/72 for v in viewport[2:]) > 20_000_000:
                                 raise ValueError("PNG слишком велик. Уменьшите DPI.")
-                            data = cairosvg.svg2png(bytestring=svg, dpi=dpi,
+                            data = cairo_renderer().svg2png(bytestring=svg, dpi=dpi,
                                 background_color=None if options["transparent"] else "white")
                         elif fmt == "pdf":
-                            data = cairosvg.svg2pdf(bytestring=svg)
-                            expected = Image.open(BytesIO(cairosvg.svg2png(
+                            from PIL import Image
+
+                            data = cairo_renderer().svg2pdf(bytestring=svg)
+                            expected = Image.open(BytesIO(cairo_renderer().svg2png(
                                 bytestring=svg, dpi=144, background_color="white"))).convert("RGB")
                             with pdf.open(stream=data, filetype="pdf") as doc:
                                 sheet = doc[0]

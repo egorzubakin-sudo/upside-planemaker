@@ -113,5 +113,28 @@
       "Export window is scoped to one floor. Public vector containment and AI remain unavailable.",
       "Furniture transfer remains available through the existing CLI."
     ]
+  },
+  "candidate_linux": {
+    "cold": {
+      "first_preview_ms": 240.17,
+      "mean_hit_test_ms": 8.29,
+      "style_handler_ms": 0.22,
+      "new_category_ms": 755.79,
+      "cached_category_ms": 104.45,
+      "cached_page_reopen_ms": 26.21,
+      "paced_offscreen_test_fps": 59.99,
+      "max_offscreen_frame_ms": 3.25
+    },
+    "warm": {
+      "first_preview_ms": 230.56,
+      "mean_hit_test_ms": 8.23,
+      "style_handler_ms": 0.44,
+      "new_category_ms": 126.76,
+      "cached_category_ms": 105.86,
+      "cached_page_reopen_ms": 27.03,
+      "paced_offscreen_test_fps": 59.99,
+      "max_offscreen_frame_ms": 7.22
+    },
+    "conditions": "Fresh and then reused application cache for the same pilot, Qt offscreen. Each case is one run."
   }
 }

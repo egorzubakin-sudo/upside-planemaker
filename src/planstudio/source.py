@@ -10,7 +10,6 @@ import stat
 import zipfile
 
 import pymupdf as pdf
-from openpyxl import load_workbook
 
 MAX_BYTES = 192 * 1024**2
 SUPPORTED = {".pdf", ".dwg", ".dxf", ".xlsx"}
@@ -125,6 +124,8 @@ def inspect(source, pages=(), header_row=1):
                     "bounds_by_layer_unrotated_pt": {key: list(rect) for key, rect in bounds.items()},
                 })
     elif source.suffix == ".xlsx":
+        from openpyxl import load_workbook
+
         if header_row < 1:
             raise ValueError("Header row must be positive")
         with zipfile.ZipFile(BytesIO(source.data)) as archive:
